@@ -1,0 +1,47 @@
+name: Release
+
+# Publishing a version: git tag v0.15.0 && git push origin v0.15.0
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Find the project folder and the version
+        run: |
+          DIR=$(dirname "$(find . -name setup.nsi | head -1)")
+          echo "DIR=$DIR" >> "$GITHUB_ENV"
+          echo "VER=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+      - name: Install tools
+        run: sudo apt-get update && sudo apt-get install -y g++-mingw-w64-x86-64 nsis
+      - name: Stamp the version from the tag
+        working-directory: ${{ env.DIR }}
+        run: sed -i "s/#define DF_VERSION L\"[^\"]*\"/#define DF_VERSION L\"$VER\"/" src/store.h
+      - name: Build the program
+        working-directory: ${{ env.DIR }}
+        run: |
+          x86_64-w64-mingw32-windres app.rc app.o
+          x86_64-w64-mingw32-g++ -std=c++17 -Os -s -static -municode -mwindows -DUNICODE -D_UNICODE src/main.cpp app.o -o DesktopFolders.exe \
+            -lgdiplus -lshell32 -lole32 -lcomdlg32 -lcomctl32 -luuid -lgdi32 -ladvapi32 -ldwmapi -luxtheme -lwinhttp -lurlmon
+      - name: Build the installer and its checksum
+        working-directory: ${{ env.DIR }}
+        run: |
+          makensis -V2 -DVER="$VER" setup.nsi
+          sha256sum "DesktopFolders-Setup-$VER.exe" | cut -d' ' -f1 > "DesktopFolders-Setup-$VER.sha256"
+          # release notes = the "## <version>" section of CHANGELOG.md
+          awk -v v="$VER" '$1=="##" && $2==v {f=1; next} $1=="##" {f=0} f' CHANGELOG.md > release-notes.md
+          if [ -s release-notes.md ]; then echo "NOTES=$DIR/release-notes.md" >> "$GITHUB_ENV"; fi
+      - name: Publish the release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            ${{ env.DIR }}/DesktopFolders-Setup-${{ env.VER }}.exe
+            ${{ env.DIR }}/DesktopFolders-Setup-${{ env.VER }}.sha256
+          body_path: ${{ env.NOTES }}
+          generate_release_notes: true
