@@ -32,7 +32,7 @@ jobs:
       - name: Build the installer and its checksum
         working-directory: ${{ env.DIR }}
         run: |
-          makensis -V2 -DVER="$VER" setup.nsi
+          makensis -V2 -DDF_RELEASE_VERSION="$VER" setup.nsi
           sha256sum "DesktopFolders-Setup-$VER.exe" | cut -d' ' -f1 > "DesktopFolders-Setup-$VER.sha256"
           # release notes = the "## <version>" section of CHANGELOG.md
           awk -v v="$VER" '$1=="##" && $2==v {f=1; next} $1=="##" {f=0} f' CHANGELOG.md > release-notes.md

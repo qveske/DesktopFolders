@@ -3,16 +3,18 @@ Unicode true
 !include LogicLib.nsh
 
 !define APPNAME "Desktop Folders"
-!define VER "0.13.0"
+!ifndef DF_RELEASE_VERSION
+  !define DF_RELEASE_VERSION "0.14.1"
+!endif
 !define UNKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\DesktopFolders"
 !define RUNKEY "Software\Microsoft\Windows\CurrentVersion\Run"
 
 Name "${APPNAME}"
-OutFile "DesktopFolders-Setup-${VER}.exe"
+OutFile "DesktopFolders-Setup-${DF_RELEASE_VERSION}.exe"
 InstallDir "$LOCALAPPDATA\Programs\DesktopFolders"
 InstallDirRegKey HKCU "Software\DesktopFolders" "InstallDir"
 RequestExecutionLevel user
-BrandingText "Desktop Folders ${VER} - Vladislav Ponamarev (qveske)"
+BrandingText "Desktop Folders ${DF_RELEASE_VERSION} - Vladislav Ponamarev (qveske)"
 
 !define MUI_ICON "app.ico"
 !define MUI_UNICON "app.ico"
@@ -68,7 +70,7 @@ Section "$(NAME_MAIN)" SecMain
   CreateShortcut "$SMPROGRAMS\Desktop Folders.lnk" "$INSTDIR\DesktopFolders.exe"
   WriteRegStr HKCU "Software\DesktopFolders" "InstallDir" "$INSTDIR"
   WriteRegStr HKCU "${UNKEY}" "DisplayName" "${APPNAME}"
-  WriteRegStr HKCU "${UNKEY}" "DisplayVersion" "${VER}"
+  WriteRegStr HKCU "${UNKEY}" "DisplayVersion" "${DF_RELEASE_VERSION}"
   WriteRegStr HKCU "${UNKEY}" "Publisher" "Vladislav Ponamarev (qveske)"
   WriteRegStr HKCU "${UNKEY}" "URLInfoAbout" "https://github.com/qveske/"
   WriteRegStr HKCU "${UNKEY}" "InstallLocation" "$INSTDIR"
