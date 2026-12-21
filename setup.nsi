@@ -4,11 +4,21 @@ Unicode true
 
 !define APPNAME "Desktop Folders"
 !ifndef DF_RELEASE_VERSION
-  !define DF_RELEASE_VERSION "0.14.1"
+  !define DF_RELEASE_VERSION "1.0.1"
 !endif
 !define UNKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\DesktopFolders"
 !define RUNKEY "Software\Microsoft\Windows\CurrentVersion\Run"
 
+!ifndef DF_FILE_VERSION
+  !define DF_FILE_VERSION "1.0.1.0"
+!endif
+VIProductVersion "${DF_FILE_VERSION}"
+VIAddVersionKey /LANG=1033 "ProductName" "Desktop Folders"
+VIAddVersionKey /LANG=1033 "FileDescription" "Desktop Folders Setup"
+VIAddVersionKey /LANG=1033 "CompanyName" "qveske"
+VIAddVersionKey /LANG=1033 "LegalCopyright" "qveske"
+VIAddVersionKey /LANG=1033 "FileVersion" "${DF_RELEASE_VERSION}"
+VIAddVersionKey /LANG=1033 "ProductVersion" "${DF_RELEASE_VERSION}"
 Name "${APPNAME}"
 OutFile "DesktopFolders-Setup-${DF_RELEASE_VERSION}.exe"
 InstallDir "$LOCALAPPDATA\Programs\DesktopFolders"
@@ -66,6 +76,11 @@ Section "$(NAME_MAIN)" SecMain
   SetOutPath "$INSTDIR"
   File "DesktopFolders.exe"
   File "README.txt"
+  File "TESTING.md"
+  SetOutPath "$INSTDIR\themes"
+  File "themes\*.dftheme"
+  SetOutPath "$INSTDIR"
+  File "DesktopFolders-Recovery.exe"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   CreateShortcut "$SMPROGRAMS\Desktop Folders.lnk" "$INSTDIR\DesktopFolders.exe"
   WriteRegStr HKCU "Software\DesktopFolders" "InstallDir" "$INSTDIR"
@@ -89,9 +104,24 @@ SectionEnd
 
 Section Uninstall
   !insertmacro StopApp
-  ExecWait '"$INSTDIR\DesktopFolders.exe" --release-all'
+  ClearErrors
+  ExecWait '"$INSTDIR\DesktopFolders.exe" --release-all' $0
+  IfErrors failed
+  IntCmp $0 0 restored
+  failed:
+  MessageBox MB_ICONSTOP "Recovery incomplete. Run DesktopFolders-Recovery first."
+  Abort
+  restored:
   Delete "$INSTDIR\DesktopFolders.exe"
+  Delete "$INSTDIR\DesktopFolders-Recovery.exe"
   Delete "$INSTDIR\README.txt"
+  Delete "$INSTDIR\TESTING.md"
+  Delete "$INSTDIR\themes\Autumn.dftheme"
+  Delete "$INSTDIR\themes\NorthernLights.dftheme"
+  Delete "$INSTDIR\themes\Glass.dftheme"
+  Delete "$INSTDIR\themes\Midnight.dftheme"
+  Delete "$INSTDIR\themes\Quiet.dftheme"
+  RMDir "$INSTDIR\themes"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"
   Delete "$SMPROGRAMS\Desktop Folders.lnk"

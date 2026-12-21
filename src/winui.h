@@ -38,7 +38,7 @@ static void UiDraw(DRAWITEMSTRUCT* d) {
     GraphicsPath p; Round(p, RectF(.5f, .5f, W - 1.f, H - 1.f), S(8));
     SolidBrush fill(u.kind == 4 ? (u.hot ? Color(130, 218, 255) : accent) : down ? Color(36, 36, 38) : u.hot ? Color(68, 68, 74) : Color(48, 48, 48)); Pen edge(u.capture || (u.hot && u.kind != 4) ? accent : Color(66, 66, 66), u.hot ? 1.5f : 1.f);
     g.FillPath(&fill, &p); g.DrawPath(&edge, &p);
-    { int id = GetDlgCtrlID(d->hwndItem); if (id >= 200 && id < 205 && id - 200 == navPage) { SolidBrush sel(Color(64, 96, 205, 255)); g.FillPath(&sel, &p); SolidBrush bar(accent); g.FillRectangle(&bar, RectF((float)S(2), H * .25f, (float)S(3), H * .5f)); } }
+    { int id = GetDlgCtrlID(d->hwndItem); if (id >= 200 && id < 206 && id - 200 == navPage) { SolidBrush sel(Color(64, 96, 205, 255)); g.FillPath(&sel, &p); SolidBrush bar(accent); g.FillRectangle(&bar, RectF((float)S(2), H * .25f, (float)S(3), H * .5f)); } }
     if (u.kind == 2 && u.sel >= 0 && u.sel < (int)u.items.size()) s = u.items[u.sel];
     if (u.kind == 3) s = u.capture ? L"…" : HotName(u.val);
     SetTextColor(dc, u.kind == 4 ? RGB(0, 0, 0) : RGB(245, 245, 245)); RECT q{S(10), 0, W - S(10), H};
@@ -77,50 +77,34 @@ static HWND UiMake(HWND parent, int kind, const std::wstring& text, int x, int y
     HWND c = CreateWindowExW(0, L"BUTTON", text.c_str(), WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, x, y, w, h, parent, (HMENU)(INT_PTR)id, 0, 0);
     ui[c].kind = kind; SetWindowSubclass(c, UiProc, 2, 0); SendMessageW(c, WM_SETFONT, (WPARAM)UiFont(), 1); return c;
 }
-static int DropList(RECT a, const std::vector<std::wstring>& items, int sel) {
-    static bool reg = false; if (!reg) { WNDCLASSW c{}; c.lpfnWndProc = DefWindowProcW; c.hInstance = GetModuleHandleW(0); c.lpszClassName = L"DFDrop"; RegisterClassW(&c); reg = true; }
-    const int n = (int)items.size(), ih = S(34), pad = S(6), w = max<int>(a.right - a.left, S(160)), h = ih * n + pad * 2; int x = a.left, y = a.bottom + S(4);
-    RECT wa; SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0); if (y + h > wa.bottom) y = a.top - h - S(4); if (x + w > wa.right) x = wa.right - w;
-    HWND d = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"DFDrop", L"", WS_POPUP, x, y, w, h, 0, 0, GetModuleHandleW(0), 0);
-    DWORD rc = 2; DwmSetWindowAttribute(d, 33, &rc, sizeof rc);
-    int hot = sel, result = -2;
-    auto paint = [&] {
-        Bitmap bm(w, h, PixelFormat32bppARGB);
-        { Graphics g(&bm); g.SetSmoothingMode(SmoothingModeAntiAlias); g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit); g.Clear(Color(255, 38, 38, 42));
-          Pen bp(Color(255, 74, 74, 82), 1.f); g.DrawRectangle(&bp, 0, 0, w - 1, h - 1);
-          FontFamily ff(L"Segoe UI"); Font ft(&ff, (float)S(13), FontStyleRegular, UnitPixel); StringFormat sf; sf.SetLineAlignment(StringAlignmentCenter); sf.SetTrimming(StringTrimmingEllipsisCharacter); sf.SetFormatFlags(StringFormatFlagsNoWrap);
-          for (int k = 0; k < n; k++) {
-              RectF ir((float)pad, (float)(pad + k * ih), (float)(w - 2 * pad), (float)ih);
-              if (k == hot) { GraphicsPath gp; Round(gp, RectF(ir.X + 2, ir.Y + 1, ir.Width - 4, ir.Height - 2), (float)S(12)); SolidBrush hb(Color(255, 64, 64, 72)); g.FillPath(&hb, &gp); }
-              if (k == sel) { SolidBrush ac(Color(255, 96, 205, 255)); g.FillRectangle(&ac, RectF(ir.X + S(6), ir.Y + ih * .3f, (float)S(3), ih * .4f)); }
-              SolidBrush tb(k == sel ? Color(255, 120, 215, 255) : Color(255, 240, 240, 244)); g.DrawString(items[k].c_str(), -1, &ft, RectF(ir.X + S(18), ir.Y, ir.Width - S(26), ir.Height), &sf, &tb);
-          } }
-        HDC dc = GetDC(d); Graphics gw(dc); gw.DrawImage(&bm, 0, 0); ReleaseDC(d, dc);
-    };
-    ShowWindow(d, SW_SHOWNA); SetCapture(d); paint();
-    MSG m;
-    while (result == -2 && GetMessageW(&m, 0, 0, 0) > 0) {
-        if (m.message == WM_MOUSEMOVE || m.message == WM_LBUTTONDOWN || m.message == WM_LBUTTONUP) {
-            POINT p{GET_X_LPARAM(m.lParam), GET_Y_LPARAM(m.lParam)}; RECT cr; GetClientRect(d, &cr); bool inside = PtInRect(&cr, p);
-            int idx = inside ? (p.y - pad) / ih : -1; if (idx < 0 || idx >= n) idx = -1;
-            if (m.message == WM_MOUSEMOVE) { if (idx != hot) { hot = idx; paint(); } } else if (m.message == WM_LBUTTONDOWN) result = idx >= 0 ? idx : -1;
-            continue;
-        }
-        if (m.message == WM_KEYDOWN) {
-            if (m.wParam == VK_ESCAPE) result = -1; else if (m.wParam == VK_RETURN) result = hot < 0 ? -1 : hot;
-            else if (m.wParam == VK_DOWN) { hot = (hot + 1) % n; paint(); } else if (m.wParam == VK_UP) { hot = (hot + n - 1) % n; paint(); }
-            continue;
-        }
-        TranslateMessage(&m); DispatchMessageW(&m);
-    }
-    ReleaseCapture(); DestroyWindow(d); return result < 0 ? -1 : result;
+static HWND activeDropOwner=nullptr;
+static int DropList(HWND control,const std::vector<std::wstring>& items,int sel){
+    HWND owner=GetAncestor(control,GA_ROOT);
+    if(activeDropOwner||items.empty()||!owner||IsIconic(owner))return -1;
+    HMENU menu=CreatePopupMenu();if(!menu)return -1;
+    for(int i=0;i<int(items.size());++i)
+        AppendMenuW(menu,MF_STRING|(i==sel?MF_CHECKED:0),i+1,items[i].c_str());
+    RECT r{};GetWindowRect(control,&r);
+    TPMPARAMS bounds{sizeof bounds,r};
+    mtext.clear();Own(menu);
+    MENUINFO info{sizeof info};info.fMask=MIM_BACKGROUND;info.hbrBack=Back();SetMenuInfo(menu,&info);
+    activeDropOwner=owner;
+    int id=TrackPopupMenuEx(menu,TPM_RETURNCMD|TPM_NONOTIFY|TPM_VERTICAL|TPM_LEFTALIGN,
+                            r.left,r.bottom,owner,&bounds);
+    activeDropOwner=nullptr;
+    DestroyMenu(menu);return id-1;
 }
 static void UiClick(HWND c) {
-    auto it = ui.find(c); if (it == ui.end()) return; Ui& u = it->second;
-    if (u.kind == 1) u.val = !u.val;
-    if (u.kind == 3) { u.capture = true; SetFocus(c); }
-    if (u.kind == 2) { RECT r; GetWindowRect(c, &r); int n = DropList(r, u.items, u.sel); if (n >= 0) u.sel = n; }
-    InvalidateRect(c, 0, FALSE);
+    auto it=ui.find(c);if(it==ui.end())return;
+    if(it->second.kind==1)it->second.val=!it->second.val;
+    if(it->second.kind==3){it->second.capture=true;SetFocus(c);}
+    if(it->second.kind==2){
+        int n=DropList(c,it->second.items,it->second.sel);
+        auto current=ui.find(c);
+        if(current==ui.end())return;
+        if(n>=0&&n<int(current->second.items.size()))current->second.sel=n;
+    }
+    if(IsWindow(c))InvalidateRect(c,nullptr,FALSE);
 }
 static HWND Dialog(const std::wstring& title, int w, int h) {
     HWND d = CreateWindowExW(WS_EX_TOPMOST, L"DFAsk", title.c_str(), WS_CAPTION | WS_SYSMENU, (GetSystemMetrics(SM_CXSCREEN) - w) / 2, (GetSystemMetrics(SM_CYSCREEN) - h) / 2, w, h, 0, 0, 0, 0);

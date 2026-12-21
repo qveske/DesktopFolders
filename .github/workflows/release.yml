@@ -17,12 +17,16 @@ jobs:
         run: |
           DIR=$(dirname "$(find . -name setup.nsi | head -1)")
           echo "DIR=$DIR" >> "$GITHUB_ENV"
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+[.][0-9]+[.][0-9]+(-(beta|rc)[.][0-9]+)?$ ]] || exit 1
           echo "VER=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
       - name: Install tools
         run: sudo apt-get update && sudo apt-get install -y g++-mingw-w64-x86-64 nsis
       - name: Stamp the version from the tag
         working-directory: ${{ env.DIR }}
-        run: sed -i "s/#define DF_VERSION L\"[^\"]*\"/#define DF_VERSION L\"$VER\"/" src/store.h
+        run: |
+          nums=$(echo "${VER%%-*}" | tr . ,)
+          sed -i -E "s/^(FILEVERSION|PRODUCTVERSION) .*/\1 $nums,0/;s/(\"(FileVersion|ProductVersion)\", )\"[^\"]*\"/\1\"$VER\"/" app.rc
+          sed -i "s/#define DF_VERSION L\"[^\"]*\"/#define DF_VERSION L\"$VER\"/" src/store.h
       - name: Build the program
         working-directory: ${{ env.DIR }}
         run: |
@@ -32,8 +36,12 @@ jobs:
       - name: Build the installer and its checksum
         working-directory: ${{ env.DIR }}
         run: |
-          makensis -V2 -DDF_RELEASE_VERSION="$VER" setup.nsi
+          x86_64-w64-mingw32-g++ -std=c++17 -Os -s -static -municode -mwindows -DUNICODE -D_UNICODE src/recovery.cpp app.o -o DesktopFolders-Recovery.exe -lshell32
+          makensis -V2 -DDF_RELEASE_VERSION="$VER" -DDF_FILE_VERSION="${VER%%-*}.0" setup.nsi
           sha256sum "DesktopFolders-Setup-$VER.exe" | cut -d' ' -f1 > "DesktopFolders-Setup-$VER.sha256"
+          touch portable.flag
+          zip -q "DesktopFolders-Portable-$VER.zip" DesktopFolders.exe DesktopFolders-Recovery.exe portable.flag Restore-Desktop.cmd Safe-Mode.cmd README.txt TESTING.md themes/*.dftheme
+          sha256sum "DesktopFolders-Portable-$VER.zip" > "DesktopFolders-Portable-$VER.digest"
           # release notes = the "## <version>" section of CHANGELOG.md
           awk -v v="$VER" '$1=="##" && $2==v {f=1; next} $1=="##" {f=0} f' CHANGELOG.md > release-notes.md
           if [ -s release-notes.md ]; then echo "NOTES=$DIR/release-notes.md" >> "$GITHUB_ENV"; fi
@@ -43,5 +51,9 @@ jobs:
           files: |
             ${{ env.DIR }}/DesktopFolders-Setup-${{ env.VER }}.exe
             ${{ env.DIR }}/DesktopFolders-Setup-${{ env.VER }}.sha256
+            ${{ env.DIR }}/DesktopFolders-Portable-${{ env.VER }}.zip
+            ${{ env.DIR }}/DesktopFolders-Portable-${{ env.VER }}.digest
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          fail_on_unmatched_files: true
           body_path: ${{ env.NOTES }}
           generate_release_notes: true

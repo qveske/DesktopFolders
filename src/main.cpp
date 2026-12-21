@@ -1,4 +1,6 @@
 #include <windows.h>
+#include <psapi.h>
+#include <windows.h>
 #include <windowsx.h>
 #include <shellapi.h>
 #include <shlobj.h>
@@ -18,7 +20,9 @@
 #include <cwchar>
 using std::min; using std::max;
 #include <gdiplus.h>
+#include "data.h"
 #include "store.h"
+#include "dock.h"
 using namespace Gdiplus;
 static const GUID IID_ImgList = {0x46EB5926, 0x582E, 0x4017, {0x9F, 0xDF, 0xE8, 0x99, 0x8D, 0xAA, 0x09, 0x50}};
 
@@ -30,7 +34,6 @@ static HHOOK desktopMouseHook = nullptr;
 static HWND marqueeWnd = nullptr;
 static bool marqueeActive = false, marqueeMoved = false, marqueeCtrl = false, marqueeDrawn = false;
 static POINT marqueeStart{}, marqueeCurrent{};
-static RECT marqueeLast{};
 static bool IsFolderSelected(int i) { return std::find(selectedFolders.begin(), selectedFolders.end(), i) != selectedFolders.end(); }
 static int S(int v) { return int(v * dpi); }
 struct Ref { int g, i; }; static std::vector<Ref> view; static std::wstring query;
@@ -39,13 +42,12 @@ static int cols = 5, side, viewOffset = 0, visibleRows = 1; static SIZE full; st
 static int pressed = -1; static int hov = -1, ldir, hold; static float lvl; static int profile;
 static bool fullscr; static HMONITOR fullMon = 0;
 static int editGroup = -1, editItem = -1; static std::wstring editText; static bool editAll = false;  // inline editing is drawn by the panel itself
-#define renameEdit ((HWND)(editGroup >= 0 ? 1 : 0))
 static int hoverZone = -1;
 static bool Dock() { return opt[7] == 1 && anchor.right > anchor.left; }
-static int dockCell = 72; static float panelScale = 1.f; static bool dockBack = false;
+static int dockCell = 72, dockPad = 0; static float panelScale = 1.f; static bool dockBack = false;
 struct PanelState { HWND panel = 0; int open_ = -1; std::vector<Ref> view; std::wstring query; RECT anchor{}; POINT at{}; int step = 0, dir = 0; HBITMAP snap = 0; RECT snapArea{};
-    int hoverZone = -1; int cols = 5, side = -1, viewOffset = 0, visibleRows = 1; SIZE full{}; HDC pdc = 0; HBITMAP pbmp = 0; void* pbits = 0; int dockCell = 72; float panelScale = 1.f; bool dockBack = false; };
-#define PANEL_VARS(X) X(panel) X(open_) X(view) X(query) X(anchor) X(at) X(step) X(dir) X(snap) X(snapArea) X(cols) X(side) X(viewOffset) X(visibleRows) X(full) X(pdc) X(pbmp) X(pbits) X(dockCell) X(panelScale) X(dockBack) X(hoverZone)
+    int hoverZone = -1; int cols = 5, side = -1, viewOffset = 0, visibleRows = 1; SIZE full{}; HDC pdc = 0; HBITMAP pbmp = 0; void* pbits = 0; int dockCell = 72, dockPad = 0; float panelScale = 1.f; bool dockBack = false; };
+#define PANEL_VARS(X) X(panel) X(open_) X(view) X(query) X(anchor) X(at) X(step) X(dir) X(snap) X(snapArea) X(cols) X(side) X(viewOffset) X(visibleRows) X(full) X(pdc) X(pbmp) X(pbits) X(dockCell) X(dockPad) X(panelScale) X(dockBack) X(hoverZone)
 static std::vector<PanelState> slots(1); static int curSlot = 0;
 static void Select(int n) {  // the globals always mirror the selected panel
     if (n == curSlot || n < 0 || n >= (int)slots.size()) return; PanelState& a = slots[curSlot]; PanelState& b = slots[n];
@@ -81,6 +83,14 @@ static HICON IconHandle(const std::wstring& p) {
     auto it = icons.find(p); if (it != icons.end()) return it->second;
     HICON h = nullptr;
 
+    if(p.size()>4&&!_wcsicmp(p.c_str()+p.size()-4,L".url")){
+        wchar_t raw[MAX_PATH]{},icon[MAX_PATH]{};
+        if(GetPrivateProfileStringW(L"InternetShortcut",L"IconFile",L"",raw,MAX_PATH,p.c_str())){
+            ExpandEnvironmentStringsW(raw,icon,MAX_PATH);
+            if(icon[1]==L':'&&GetDriveTypeW(std::wstring(icon,3).c_str())==DRIVE_FIXED)
+                h=BigIcon(icon,(int)GetPrivateProfileIntW(L"InternetShortcut",L"IconIndex",0,p.c_str()));
+        }
+    }
     // Resolve a .lnk's explicit icon location first. Some shortcuts use an icon
     // stored in a different EXE/DLL and must not be represented by the generic
     // shortcut/file-type icon.
@@ -134,7 +144,7 @@ static HICON IconHandle(const std::wstring& p) {
     SHFILEINFOW fi{}; IImageList* list = nullptr;
     if (!h) { size_t d = p.rfind(L'.'); if (d != p.npos && (!_wcsicmp(p.c_str() + d, L".exe") || !_wcsicmp(p.c_str() + d, L".ico") || !_wcsicmp(p.c_str() + d, L".dll"))) h = BigIcon(p.c_str(), 0); }
     if (!h && SHGetFileInfoW(p.c_str(), 0, &fi, sizeof fi, SHGFI_SYSICONINDEX)) {
-        if (SUCCEEDED(SHGetImageList(SHIL_EXTRALARGE, IID_ImgList, (void**)&list))) {
+        if (SUCCEEDED(SHGetImageList(SHIL_JUMBO, IID_ImgList, (void**)&list))) {
             if (FAILED(list->GetIcon(fi.iIcon, ILD_TRANSPARENT, &h))) h = nullptr;
             list->Release(); list = nullptr;
         }
@@ -169,13 +179,31 @@ static bool PathAlive(const std::wstring& p) {  // cached for a few seconds; net
     seen[p] = {now, ok}; return ok;
 }
 static ULONGLONG iconDeadline = 0; static bool iconsPending = false;  // while set, slow icon loads are postponed to a timer
+static std::map<std::wstring, Icon> cache;
+static double processCpu=0;
+static void CpuSample(){
+    static ULONGLONG wall=0,previous=0;
+    FILETIME start,stop,kernel,user;
+    if(!GetProcessTimes(GetCurrentProcess(),&start,&stop,&kernel,&user))return;
+    auto ticks=[](FILETIME f)->ULONGLONG{return (ULONGLONG(f.dwHighDateTime)<<32)|f.dwLowDateTime;};
+    ULONGLONG now=GetTickCount64(),current=ticks(kernel)+ticks(user);
+    if(wall&&now>wall)processCpu=(current-previous)*0.01/(now-wall)/max(1u,(unsigned)GetActiveProcessorCount(ALL_PROCESSOR_GROUPS));
+    wall=now;previous=current;
+}
+static void TrimIcons(size_t limit){
+    while(cache.size()>limit){
+        auto it=cache.begin();delete it->second.b;
+        if(it->second.h)DestroyIcon(it->second.h);
+        icons.erase(it->first);cache.erase(it);
+    }
+}
 static Icon IconFor(const std::wstring& p) {
-    static std::map<std::wstring, Icon> cache; auto it = cache.find(p); if (it != cache.end()) return it->second;
+     auto it = cache.find(p); if (it != cache.end()) return it->second;
     if (iconDeadline && GetTickCount64() > iconDeadline) { iconsPending = true; return Icon{}; }
     Icon r; r.h = IconHandle(p); if (r.h) r.b = IconBitmap(r.h); cache[p] = r; return r;
 }
 static HFONT UiFont() {
-    static HFONT f = CreateFontW(-S(12), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI"); return f;
+    static HFONT f = CreateFontW(-int(std::lround(13*dpi)), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI"); return f;
 }
 static void DarkTitle(HWND w) { DWORD round = 2; DwmSetWindowAttribute(w, 33, &round, sizeof round); BOOL on = 1; DwmSetWindowAttribute(w, 20, &on, sizeof on); }
 #include "style.h"
@@ -198,23 +226,20 @@ static std::wstring MoveInto(const std::wstring& from, const std::wstring& dir) 
 }
 // Items taken from the desktop keep their file where it is; only the Hidden attribute is set (and cleared again on release).
 // This never touches cloud-synced folders, is instant and cannot lose data. Older items that were moved to Documents are still restored.
+static bool Journal(const std::wstring& p,bool hide){
+    auto name=cfg+L".visibility"; FILE* f=_wfopen(name.c_str(),L"ab");if(!f)return false;
+    auto line=(hide?L"+":L"-")+p+L"\n";bool ok=fwrite(line.data(),2,line.size(),f)==line.size();
+    return !fclose(f)&&ok;
+}
 static bool Release(Item& it) {
     if (it.hid) {
         DWORD a = GetFileAttributesW(it.path.c_str());
-        if (a != INVALID_FILE_ATTRIBUTES) SetFileAttributesW(it.path.c_str(), a & ~FILE_ATTRIBUTE_HIDDEN);
-        it.hid = 0; SHChangeNotify(SHCNE_ATTRIBUTES, SHCNF_PATHW, it.path.c_str(), 0); return true;
+        if(a==INVALID_FILE_ATTRIBUTES){auto e=GetLastError();if(e!=ERROR_FILE_NOT_FOUND&&e!=ERROR_PATH_NOT_FOUND)return false;}
+        else if((a&FILE_ATTRIBUTE_HIDDEN)&&!SetFileAttributesW(it.path.c_str(), (a & ~FILE_ATTRIBUTE_HIDDEN)?(a & ~FILE_ATTRIBUTE_HIDDEN):FILE_ATTRIBUTE_NORMAL)){Log(L"Restore failed: "+it.path);return false;}
+        Journal(it.path,false); it.hid = 0; SHChangeNotify(SHCNE_ATTRIBUTES, SHCNF_PATHW, it.path.c_str(), 0); return true;
     }
     if (In(it.path, Storage())) { std::wstring r = MoveInto(it.path, Dir(CSIDL_DESKTOPDIRECTORY)); if (In(r, Storage())) return false; it.path = r; }
     return true;
-}
-static std::wstring Return(const std::wstring& p) {
-    std::wstring result = In(p, Storage()) ? MoveInto(p, Dir(CSIDL_DESKTOPDIRECTORY)) : p;
-    if (result != p || In(result, Dir(CSIDL_DESKTOPDIRECTORY))) {
-        std::wstring desktop = Dir(CSIDL_DESKTOPDIRECTORY);
-        SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW, desktop.c_str(), 0);
-        SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW, result.c_str(), 0);
-    }
-    return result;
 }
 static std::wstring PutOnDesktop(const std::wstring& target, const std::wstring& title) {
     std::wstring desktop = Dir(CSIDL_DESKTOPDIRECTORY);
@@ -248,29 +273,50 @@ static void Round(GraphicsPath& p, RectF r, float d) {
     p.AddArc(r.GetRight() - d, r.GetBottom() - d, d, d, 0, 90); p.AddArc(r.X, r.GetBottom() - d, d, d, 90, 90); p.CloseFigure();
 }
 static void Text(Graphics& g, const std::wstring& s, RectF r, float size, bool px = false, Color ink = Color(255, 245, 245, 255), bool vc = false) {
-    static std::map<int, Font*> fonts; static FontFamily* fam[2];
+    static std::map<int, Font*> fonts; static FontFamily* fam[7];
     if (!s.size() && size < 0) { for (auto& f : fonts) delete f.second; fonts.clear(); for (auto& f : fam) { delete f; f = 0; } return; }  // release before GDI+ shuts down
-    FontFamily*& ff = fam[px]; if (!ff) ff = new FontFamily(px ? L"Consolas" : L"Segoe UI");
-    Font*& fp = fonts[(px << 20) | int(size * dpi * 10)]; if (!fp) fp = new Font(ff, size * dpi, FontStyleRegular, UnitPixel);
+    const wchar_t* faces[]={L"Segoe UI",L"Consolas",L"Segoe UI",L"Consolas",L"Arial",L"Georgia",L"Tahoma"};
+    int face=opt[25]?opt[25]+1:int(px);
+    FontFamily*& ff=fam[face];if(!ff)ff=new FontFamily(faces[face]);
+    const float scales[]={1,.85f,.95f,1.05f,1.15f};size*=scales[opt[26]];
+    if((opt[34]&2)&&ink.GetA()==255)ink=Color(ink.GetA(),GetRValue(opt[31]),GetGValue(opt[31]),GetBValue(opt[31]));
+    GraphicsState saved=g.Save();Matrix transform;g.GetTransform(&transform);
+    REAL matrix[6]{};transform.GetElements(matrix);g.ResetTransform();
+    r=RectF(std::round(r.X*matrix[0]+matrix[4]),std::round(r.Y*matrix[3]+matrix[5]),
+            std::round(r.Width*matrix[0]),std::round(r.Height*matrix[3]));
+    int pixels=max(1,int(std::lround(size*dpi*matrix[3])));
+    g.SetPixelOffsetMode(PixelOffsetModeNone);
+    g.SetTextRenderingHint(px?TextRenderingHintSingleBitPerPixelGridFit:TextRenderingHintAntiAliasGridFit);
+    g.SetTextContrast(3);
+    Font*& fp=fonts[(face<<20)|pixels];if(!fp)fp=new Font(ff,float(pixels),FontStyleRegular,UnitPixel);
     Font& font = *fp;
     StringFormat sf; sf.SetAlignment(StringAlignmentCenter); if (vc) sf.SetLineAlignment(StringAlignmentCenter); sf.SetTrimming(StringTrimmingEllipsisCharacter); sf.SetFormatFlags(StringFormatFlagsLineLimit);
-    SolidBrush white(ink); g.DrawString(s.c_str(), -1, &font, r, &sf, &white);
+    if(opt[33]&&ink.GetA()==255){RectF shadow=r;shadow.Offset(dpi,dpi);SolidBrush dark(Color(160,0,0,0));g.DrawString(s.c_str(),-1,&font,shadow,&sf,&dark);}
+    SolidBrush white(ink); g.DrawString(s.c_str(), -1, &font, r, &sf, &white);g.Restore(saved);
 }
 static RECT Work(const RECT& r) { MONITORINFO m{sizeof m}; GetMonitorInfoW(MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST), &m); return m.rcWork; }
 // One distinct surface per theme. Pure Glass is almost fully transparent: only its rim and glints are drawn.
 static void Surface(Graphics& g, int th, GraphicsPath& p, COLORREF tint, bool tinted, bool panel) {
     RectF r; p.GetBounds(&r); const float w = r.Width, h = r.Height; (void)panel;
+    if(opt[34]&1){tinted=true;tint=opt[30];}
     auto C = [&](int a, int R, int G, int B, int mul) {
         if (tinted) { R = min(255, GetRValue(tint) * mul / 100); G = min(255, GetGValue(tint) * mul / 100); B = min(255, GetBValue(tint) * mul / 100); }
         return Color((BYTE)a, (BYTE)R, (BYTE)G, (BYTE)B);
     };
     auto fill = [&](Color a, Color b, LinearGradientMode m = LinearGradientModeVertical) { LinearGradientBrush br(r, a, b, m); g.FillPath(&br, &p); };
-    auto rim = [&](Color c, float wd) { Pen pen(c, wd); g.DrawPath(&pen, &p); };
+    auto rim = [&](Color c, float wd) { if(opt[27]==1)return;if(opt[27])wd=(opt[27]-1)*dpi;if(opt[34]&4)c=Color(255,GetRValue(opt[32]),GetGValue(opt[32]),GetBValue(opt[32]));Pen pen(c, wd); g.DrawPath(&pen, &p); };
     auto clipped = [&](auto draw) { g.SetClip(&p); draw(); g.ResetClip(); };
     auto band = [&](float y0, float hh, Color a, Color b) {
         if (panel) { float cap = 30 * dpi; if (hh > cap) { if (y0 > h * .5f) y0 = h - cap; hh = cap; } }
         LinearGradientBrush br(RectF(r.X, r.Y + y0, w, max(1.f, hh)), a, b, LinearGradientModeVertical); clipped([&] { g.FillRectangle(&br, RectF(r.X, r.Y + y0, w, max(1.f, hh))); }); };
     const float d = dpi;
+    if(opt[24]){
+        int a=opt[24]==3?98:248;
+        tinted=true;
+        fill(C(a,0,0,0,100),C(a,0,0,0,opt[24]==1?100:52),LinearGradientModeForwardDiagonal);
+        if(opt[24]==3)band(0,h*.36f,Color(100,255,255,255),Color(0,255,255,255));
+        rim(Color(150,235,240,255),dpi);return;
+    }
     switch (th) {
     case 0: fill(C(245, 72, 112, 190, 100), C(245, 34, 62, 130, 55)); band(0, 10 * d, Color(70, 255, 255, 255), Color(0, 255, 255, 255)); rim(Color(150, 205, 222, 255), 1.2f); break;
     case 1: fill(C(150, 96, 80, 215, 100), C(190, 26, 22, 84, 40), LinearGradientModeForwardDiagonal); rim(Color(130, 196, 184, 255), 1.f); break;
@@ -314,8 +360,11 @@ static void Paint(HWND w, int idx, bool isPanel, int x, int y, int W, int H) {
         if (!px) g.SetPixelOffsetMode(PixelOffsetModeHighQuality);
         g.ScaleTransform(k, k);
         static const int diameter[10] = {22, 30, 18, 12, 1, 46, 44, 12, 16, 48};
-        GraphicsPath p; Round(p, RectF(1, 1, bw - 3.f, bh - 3.f), px ? 1 : S(diameter[th]));
-        if (isPanel && (th == 1 || th == 5 || th == 8) && snap) {  // frosted backdrop: blurred snapshot of what lies behind
+        const bool compactDock=isPanel&&Dock()&&dockPad==0;
+        GraphicsPath p;
+        if(compactDock)Round(p,RectF(0,0,float(bw),float(bh)),px?1:S(diameter[th]*3/5));
+        else Round(p, RectF(1, 1, bw - 3.f, bh - 3.f), px ? 1 : S(opt[23]?opt[23]*12:diameter[th]));
+        if (isPanel && (opt[24]==3 || (!opt[24]&&(th == 1 || th == 5 || th == 8))) && snap) {  // frosted backdrop: blurred snapshot of what lies behind
             Bitmap b(snap, 0); g.SetClip(&p); g.SetInterpolationMode(InterpolationModeHighQualityBilinear);
             g.DrawImage(&b, RectF(0, 0, W, H), (x - snapArea.left) / 16.f, (y - snapArea.top) / 16.f, W / 16.f, H / 16.f, UnitPixel); g.ResetClip();
         }
@@ -348,7 +397,7 @@ static void Paint(HWND w, int idx, bool isPanel, int x, int y, int W, int H) {
         auto hoverBox = [&](RectF rc, float diameter) { GraphicsPath hp; Round(hp, rc, diameter); const bool light = th == 3; SolidBrush hb(light ? Color(26, 0, 0, 0) : Color(36, 255, 255, 255)); Pen hq(light ? Color(70, 0, 0, 0) : Color(100, 255, 255, 255), 1.f); g.FillPath(&hb, &hp); g.DrawPath(&hq, &hp); };
         auto text = [&](const std::wstring& t, RectF r, float sz, bool vc = false) {
             const bool onPlate = !mini; Color ink = th == 3 && onPlate ? Color(255, 28, 32, 44) : Color(255, 245, 245, 255);
-            if (!(th == 3 && onPlate) && (th == 5 || th == 6 || th == 8 || mini || !onPlate)) { RectF q = r; q.Offset(1, 1); Text(g, t, q, sz, px, Color(th == 6 ? 190 : 150, 0, 0, 0), vc); }
+            if (!opt[33] && (th == 6 || !onPlate)) { RectF q = r; q.Offset(1, 1); Text(g, t, q, sz, px, Color(th == 6 ? 190 : 150, 0, 0, 0), vc); }
             Text(g, t, r, sz, px, ink, vc);
         };
         std::wstring label = opt[15] && !isPanel ? f.name + L" (" + std::to_wstring(f.items.size()) + L")" : f.name;
@@ -367,16 +416,16 @@ static void Paint(HWND w, int idx, bool isPanel, int x, int y, int W, int H) {
         } else if (Dock()) { // Compact, scrollable Sliding Dock.
             int end = min((int)view.size(), viewOffset + visibleRows);
             const bool horizontalDock = side >= 2;
-            const int iconSize = max(28, dockCell - 22);
-            const int cell = S(dockCell);
-            auto cellRect = [&](int slot) { return horizontalDock ? RectF((float)(S(8) + slot * cell), 0.f, (float)cell, (float)cell) : RectF(0.f, (float)(S(8) + slot * cell), (float)cell, (float)cell); };
+            const int iconSize = max(1,(dockCell*2+1)/3);
+            const int cell = dockCell;
+            auto cellRect = [&](int slot) { return horizontalDock ? RectF((float)(dockPad + slot * cell), 0.f, (float)cell, (float)cell) : RectF(0.f, (float)(dockPad + slot * cell), (float)cell, (float)cell); };
             auto boxFor = [&](int slot) { RectF c = cellRect(slot); c.Inflate(-(float)S(4), -(float)S(4)); return c; };
             if (dockBack) { if (hoverZone == 2) hoverBox(boxFor(0), (float)S(14)); RectF c = cellRect(0); glyph(1, c.X + c.Width / 2, c.Y + c.Height / 2); }
             for (int n = viewOffset; n < end; n++) {
                 int slot = n - viewOffset + (dockBack ? 1 : 0); Ref r = view[n]; Group& v = folders[r.g]; RectF c = cellRect(slot);
-                int ix = int(c.X + (cell - S(iconSize)) / 2), iy = int(c.Y + (cell - S(iconSize)) / 2);
+                int ix = int(c.X + (cell - iconSize) / 2), iy = int(c.Y + (cell - iconSize) / 2);
                 if (hoverZone == 10 + n) hoverBox(boxFor(slot), (float)S(14));
-                if (r.i < 0) nested(v, ix, iy, S(iconSize)); else { draw.push_back({IconFor(v.items[r.i].path), ix, iy, S(iconSize)}); if (!PathAlive(v.items[r.i].path)) draw.back().a = .4f; }
+                if (r.i < 0) nested(v, ix, iy, iconSize); else { draw.push_back({IconFor(v.items[r.i].path), ix, iy, iconSize}); if (!PathAlive(v.items[r.i].path)) draw.back().a = .4f; }
             }
             if (view.empty() && !dockBack) { if (hoverZone == 1) hoverBox(boxFor(0), (float)S(14)); RectF c = cellRect(0); glyph(0, c.X + c.Width / 2, c.Y + c.Height / 2); }
         } else {
@@ -395,14 +444,15 @@ static void Paint(HWND w, int idx, bool isPanel, int x, int y, int W, int H) {
             int end = min((int)view.size(), viewOffset + cols * visibleRows);
             for (int n = viewOffset; n < end; n++) {
                 int row = (n - viewOffset) / cols;
+                const int sizes[]={48,32,40,52,56};int iconSz=S(int(sizes[opt[28]]*panelScale));
                 int cx = S(12 + ((n - viewOffset) % cols) * CW), cy = S(HEAD + row * CH); Ref r = view[n]; Group& v = folders[r.g];
                 if (hoverZone == 10 + n) hoverBox(RectF(cx + S(6), cy + S(int(2 * panelScale)), S(CW) - S(12), S(int(90 * panelScale))), S(int(16 * panelScale)));
                 if (r.i >= 0) {
-                    draw.push_back({IconFor(v.items[r.i].path), cx + S(int(24 * panelScale)), cy + S(int(8 * panelScale)), S(int(48 * panelScale))}); if (!PathAlive(v.items[r.i].path)) draw.back().a = .4f;
+                    draw.push_back({IconFor(v.items[r.i].path), cx+(S(CW)-iconSz)/2,cy+S(int(32*panelScale))-iconSz/2,iconSz}); if (!PathAlive(v.items[r.i].path)) draw.back().a = .4f;
                     if (editGroup == r.g && editItem == r.i) editField(RectF((float)(cx + S(6)), (float)(cy + S(int(58 * panelScale))), (float)(S(CW) - S(12)), (float)S(int(26 * panelScale))), 12 * panelScale);
                     else text(v.items[r.i].title, RectF(cx + S(8), cy + S(int(58 * panelScale)), S(CW) - S(16), S(int(32 * panelScale))), 12 * panelScale);
                 } else {
-                    nested(v, cx + S(int(24 * panelScale)), cy + S(int(8 * panelScale)), S(int(48 * panelScale)));
+                    nested(v, cx+(S(CW)-iconSz)/2,cy+S(int(32*panelScale))-iconSz/2,iconSz);
                     if (editGroup == r.g && editItem == -1) editField(RectF((float)(cx + S(6)), (float)(cy + S(int(58 * panelScale))), (float)(S(CW) - S(12)), (float)S(int(26 * panelScale))), 12 * panelScale);
                     else text(v.name, RectF(cx + S(8), cy + S(int(58 * panelScale)), S(CW) - S(16), S(int(32 * panelScale))), 12 * panelScale);
                 }
@@ -435,7 +485,7 @@ static void Paint(HWND w, int idx, bool isPanel, int x, int y, int W, int H) {
     SelectObject(dc, old); DeleteObject(bmp); DeleteDC(dc); ReleaseDC(0, screen);
 }
 static void TilePaint(int i) { Group& f = folders[i]; SIZE z = TileSize(Sz(f)); Paint(tiles[i], i, false, f.x, f.y, z.cx, z.cy); }
-static void RefreshSelection() { for (int k = 0; k < (int)tiles.size(); ++k) if (tiles[k]) TilePaint(k); }
+static void RefreshSelection() { for (int k = 0; k < (int)tiles.size()&&k<(int)folders.size(); ++k) if (tiles[k]) TilePaint(k); }
 static std::vector<RECT> DesktopIconRects();
 static LRESULT CALLBACK MarqueeWndProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_NCHITTEST) return HTTRANSPARENT;
@@ -469,12 +519,14 @@ static void DrawMarquee(POINT a, POINT b) {
     }
 }
 static void HideMarquee() { if (marqueeWnd) ShowWindow(marqueeWnd, SW_HIDE); }
+static HWND DesktopListView();
 static bool IsDesktopBackgroundPoint(POINT p) {
     HWND hit = WindowFromPoint(p);
     for (HWND w = hit; w; w = GetParent(w)) {
         wchar_t name[64]{}; GetClassNameW(w, name, 64);
         if (!wcscmp(name, L"DFTile") || !wcscmp(name, L"DFPanel")) return false;
-        if (!wcscmp(name, L"SysListView32") || !wcscmp(name, L"SHELLDLL_DefView") ||
+        if (!wcscmp(name,L"SysListView32")) return w==DesktopListView();
+        if (!wcscmp(name, L"SHELLDLL_DefView") ||
             !wcscmp(name, L"Progman") || !wcscmp(name, L"WorkerW")) return true;
     }
     return false;
@@ -487,6 +539,10 @@ static LRESULT CALLBACK DesktopMouseProc(int code, WPARAM wp, LPARAM lp) {
         if (wp == WM_LBUTTONDOWN) {
             marqueeActive = marqueeMoved = marqueeDrawn = false;
             if (open_ < 0 && IsDesktopBackgroundPoint(p)) {
+                static DWORD last=0;static POINT pos{};
+                if(opt[21]&&last&&m->time-last<=GetDoubleClickTime()&&abs(pos.x-p.x)<GetSystemMetrics(SM_CXDOUBLECLK)&&abs(pos.y-p.y)<GetSystemMetrics(SM_CYDOUBLECLK)){
+                    PostMessageW(mainWnd,WM_APP+10,0,MAKELPARAM(p.x,p.y));last=0;
+                }else{last=m->time;pos=p;}
                 {
                     marqueeActive = true; marqueeStart = marqueeCurrent = p;
                     marqueeCtrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
@@ -692,7 +748,7 @@ static void Animate() {
 }
 static void EndRename(bool keep); static void HideTip();
 static void ClosePanel() {
-    HideTip(); if (renameEdit) EndRename(true);
+    HideTip(); if (editGroup >= 0) EndRename(true);
     if (open_ >= 0 && open_ < (int)folders.size() && folders[open_].parent == -3) folders[open_].parent = -4;  // finished search group, dropped on the next rebuild
     if (open_ < 0) return; open_ = -1;
     if (opt[3]) { dir = -1; if (step <= 0) step = 100; SetTimer(panel, 1, 15, 0); }
@@ -727,36 +783,40 @@ static void Show() {
     SIZE sourceTile = TileSize(Sz(folders[open_]));
     float sx = sourceTile.cx / float(S(116)), sy = sourceTile.cy / float(S(128));
     panelScale = max(0.78f, min(1.45f, (sx + sy) * 0.5f));
-    CW = max(76, int(96 * panelScale + 0.5f));
-    CH = max(76, int(96 * panelScale + 0.5f));
+    CW = max(76, int((96+4*opt[29]) * panelScale + 0.5f));
+    CH = max(76, int((96+4*opt[29]) * panelScale + 0.5f));
     HEAD = max(42, int(52 * panelScale + 0.5f));
-    dockCell = max(60, min(116, int(min(sourceTile.cx, sourceTile.cy) * 0.60f / dpi + 0.5f)));
+
     if (Dock()) {
         // Dock orientation follows the nearest desktop edge:
         // top/bottom folders -> vertical dock; left/right folders -> horizontal dock.
         const bool horizontalDock = side >= 2;
         dockBack = folders[open_].parent >= 0;
-        const int maxSlots = horizontalDock ? max(1, (waW - S(16)) / S(dockCell))
-                                            : max(1, (waH - S(16)) / S(dockCell));
+        auto root=VisibleDockAnchor(t.right-t.left,t.bottom-t.top,dpi);
+        const int cross=horizontalDock?root.h:root.w;
+        dockPad=root.pad;
+        const int span=side==0?wa.bottom-t.bottom:side==1?t.top-wa.top:side==2?wa.right-t.right:t.left-wa.left;
+        const auto layout=DockMetrics(cross,span-gap,dockPad,dockBack,!view.empty());
+        dockCell=layout.cell;
+        const int maxSlots=layout.capacity;
         const int contentSlots = max(0, maxSlots - (dockBack ? 1 : 0));
         cols = 1;
         visibleRows = min(contentSlots, (int)view.size());
         viewOffset = min(viewOffset, max(0, (int)view.size() - visibleRows));
         const int slots = max(1, visibleRows + (dockBack ? 1 : 0));
-        const int W = horizontalDock ? S(16 + slots * dockCell) : S(dockCell);
-        const int H = horizontalDock ? S(dockCell) : S(16 + slots * dockCell);
+        const int W = horizontalDock ? (2*dockPad+slots*dockCell) : dockCell;
+        const int H = horizontalDock ? dockCell : (2*dockPad+slots*dockCell);
         const int gapDock = S(8);
-        int x = t.left + ((t.right - t.left) - W) / 2;
+        int x = t.left + root.x + (root.w-W)/2;
         int y = t.top + ((t.bottom - t.top) - H) / 2;
-        const Group& og = folders[open_];
-        const int line = t.top + (Sz(og) == 4 ? S(28) : int(S(53) * Scale(og.size)));
+        const int line=t.top+root.y+root.h/2;
         if (side == 0) y = t.bottom + gapDock;          // top -> down
-        else if (side == 1) y = t.top - gapDock - H;   // bottom -> up
+        else if (side == 1) y = t.top + root.y - gapDock - H;   // bottom -> up
         else if (side == 2) {
-            x = t.right + gapDock;                     // left -> right
+            x = t.left + root.x + root.w + gapDock;                     // left -> right
             y = line - H / 2;
         } else if (side == 3) {
-            x = t.left - gapDock - W;                  // right -> left
+            x = t.left + root.x - gapDock - W;                  // right -> left
             y = line - H / 2;
         }
         // Clamp only when the dock would cross the monitor work-area boundary.
@@ -846,19 +906,40 @@ static void Rebuild() {
 }
 static void Changed() { Save(); Rebuild(); }
 static void Refresh() { Save(); for (int k = 0; k < (int)tiles.size(); ++k) if (tiles[k]) TilePaint(k); if (open_ >= 0) Show(); }
-static void AddPath(int i, const std::wstring& p) {
+static bool DesktopOrigin(const std::wstring& p){
+    return In(p,Dir(CSIDL_DESKTOPDIRECTORY))||In(p,Dir(CSIDL_COMMON_DESKTOPDIRECTORY));
+}
+static bool ShortcutFile(const std::wstring& path){
+    auto dot=path.find_last_of(L'.');if(dot==path.npos)return false;
+    auto ext=path.c_str()+dot;
+    return !_wcsicmp(ext,L".lnk")||!_wcsicmp(ext,L".url")||!_wcsicmp(ext,L".appref-ms");
+}
+static void AddPath(int i, const std::wstring& p,bool dropped=false) {
     std::wstring n = p.substr(p.find_last_of(L'\\') + 1); size_t d = n.rfind(L'.');
     if (d != n.npos && d > 0) n.resize(d);
-    for (auto& it : folders[i].items) if (!lstrcmpiW(it.path.c_str(), p.c_str())) return;
-    bool desk = In(p, Dir(CSIDL_DESKTOPDIRECTORY)) || In(p, Dir(CSIDL_COMMON_DESKTOPDIRECTORY));
-    Item item{p, n.empty() ? p : n};
-    if (desk) {
-        DWORD a = GetFileAttributesW(p.c_str());
-        if (a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_HIDDEN)) {
-            if (SetFileAttributesW(p.c_str(), a | FILE_ATTRIBUTE_HIDDEN)) { item.hid = 1; SHChangeNotify(SHCNE_ATTRIBUTES, SHCNF_PATHW, p.c_str(), 0); }
-            else { Log(L"Could not hide desktop item: " + p); UiBox(mainWnd, T(L"Не удалось скрыть исходный файл (нужны права администратора). Он останется на рабочем столе.", L"Could not hide the original file (administrator rights needed). It stays on the desktop.").c_str(), L"Desktop Folders", MB_ICONWARNING); }
+    auto& list=folders[i].items;
+    auto existing=std::find_if(list.begin(),list.end(),[&](const Item& it){return !_wcsicmp(it.path.c_str(),p.c_str());});
+    const bool duplicate=existing!=list.end();
+    bool hide=DesktopOrigin(p)&&(!portable||(dropped&&ShortcutFile(p)));
+    if(duplicate&&!hide)return;
+    Item item{p,n.empty()?p:n};
+    if(hide){
+        DWORD attr=GetFileAttributesW(p.c_str());
+        if(attr!=INVALID_FILE_ATTRIBUTES&&!(attr&FILE_ATTRIBUTE_HIDDEN)&&
+           !(portable&&(attr&FILE_ATTRIBUTE_DIRECTORY))){
+            const bool recorded=Journal(p,true);
+            if(!recorded||!SetFileAttributesW(p.c_str(),(attr&~FILE_ATTRIBUTE_NORMAL)|FILE_ATTRIBUTE_HIDDEN)){
+                if(recorded)Journal(p,false);
+                Log(L"Cannot hide original: "+p);
+                UiBox(mainWnd,T(L"Оригинал остался видимым. Проверьте права на ярлык и доступ к папке данных.",L"Original remains visible. Check shortcut permissions and the data folder.").c_str(),L"Desktop Folders",MB_ICONWARNING);
+                if(dropped)return;
+            }else{
+                if(duplicate)existing->hid=1;else item.hid=1;
+                SHChangeNotify(SHCNE_ATTRIBUTES,SHCNF_PATHW,p.c_str(),nullptr);
+            }
         }
     }
+    if(duplicate)return;
     folders[i].items.push_back(item);
 }
 static bool Ask(std::wstring& s, const std::wstring& prompt);
@@ -914,7 +995,7 @@ static void HelpWindow() {
 }
 static void DeleteAllFolders() {
     if (UiBox(mainWnd, T(L"Удалить все папки с рабочего стола? Скрытые ярлыки вернутся на рабочий стол.", L"Delete all folders from the desktop? Hidden shortcuts return to the desktop.").c_str(), L"Desktop Folders", MB_YESNO) != IDYES) return;
-    CloseAllPanels(); for (auto& f : folders) for (auto& it : f.items) Release(it);
+    CloseAllPanels(); for (auto& f : folders) for (auto& it : f.items) if(!Release(it)){MessageBoxW(mainWnd,it.path.c_str(),L"Restore failed",MB_ICONERROR);return;}
     folders.clear(); selectedFolders.clear(); Save(); Rebuild();
 }
 static void RestartApp() {
@@ -947,7 +1028,6 @@ static void AddDialog(int i) {
     if (!*f) AddPath(i, dir); else for (; *f; f += wcslen(f) + 1) AddPath(i, dir + L"\\" + f);
     Refresh(); OpenPanel(i, anchor);
 }
-static int renItem = -1; static COLORREF editBg = RGB(44, 44, 52), editFg = RGB(245, 245, 245); static HBRUSH editBrush = 0; static HFONT editFont = 0;
 static void EndRename(bool keep) {
     if (editGroup < 0) return; int g = editGroup, it = editItem; editGroup = -1; editItem = -1;
     std::wstring nm = editText; for (auto& c : nm) if (c < 32) c = L' ';
@@ -959,15 +1039,32 @@ static bool StartItemRename(int g, int item, int n) {
 }
 static void StartRename(int i) { editGroup = i; editItem = -1; editText = folders[i].name; editAll = true; Show(); }
 static std::wstring ConfigFile(const std::wstring& dir, int n) { return dir + L"\\config" + (n ? std::to_wstring(n + 1) : L"") + L".txt"; }
+#include "extras.h"
 static void SetProfile(int n) {
-    if (n == profile) return;
-    CloseAllPanels(); Save(); profile = n; cfg = ConfigFile(cfg.substr(0, cfg.find_last_of(L'\\')), n);
+    if (n == profile||n<0||n>=6||Actions::safe()) return;
+    CloseAllPanels(); Save(); Boards::closeAll(); profile = n; cfg = ConfigFile(cfg.substr(0, cfg.find_last_of(L'\\')), n);
     if (!LoadFile(cfg) && !LoadFile(cfg + L".bak")) { folders = {{S(160), S(60), T(L"Новая папка", L"New folder"), {}}}; Save(); }
-    DWORD v = n; RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\DesktopFolders", L"Profile", REG_DWORD, &v, sizeof v);
-    Rebuild(); Hotkeys(false); Tray();
+    DWORD v = n; if(portable)WritePrivateProfileStringW(L"App",L"Profile",std::to_wstring(n).c_str(),(DataRoot()+L"\\local.ini").c_str());else RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\DesktopFolders", L"Profile", REG_DWORD, &v, sizeof v);
+    if(CopyFileW(cfg.c_str(),(cfg+L".before-1.0.0").c_str(),TRUE)){
+        CopyFileW((cfg+L".views.ini").c_str(),(cfg+L".before-1.0.0.views.ini").c_str(),TRUE);Save();
+    }
+    StartHistory(); Rebuild(); Hotkeys(false); Tray(); Boards::restore();
 }
 static void Suggest(const std::wstring& p) {
     static std::wstring last; static bool asking = false; size_t d = p.find_last_of(L'.');
+    if(!asking&&!Actions::safe()&&GetTickCount64()>=quietUntil&&p!=last&&d!=p.npos){
+        DWORD a=GetFileAttributesW(p.c_str());
+        if(a!=INVALID_FILE_ATTRIBUTES&&!(a&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_SYSTEM|FILE_ATTRIBUTE_HIDDEN|FILE_ATTRIBUTE_TEMPORARY))){
+            for(auto& g:folders)if(g.parent==-1){
+                auto key=L"Rule"+g.uid;
+                auto mask=Boards::read(key,L"mask");
+                if(mask.empty()||!Boards::matches(p,mask))continue;
+                for(auto& it:g.items)if(!_wcsicmp(it.path.c_str(),p.c_str()))return;
+                last=p;g.items.push_back({p,p.substr(p.find_last_of(L'\\')+1)});
+                Changed();return;
+            }
+        }
+    }
     if (asking || GetTickCount64() < quietUntil || !opt[19] || p == last || d == p.npos || (lstrcmpiW(p.c_str() + d, L".lnk") && lstrcmpiW(p.c_str() + d, L".url"))) return;
     last = p; asking = true; struct Done { bool& f; ~Done() { f = false; } } done{asking};
     std::wstring q = T(L"Новый ярлык на рабочем столе. Добавить в папку?\n", L"New desktop shortcut. Add it to a folder?\n") + p.substr(p.find_last_of(L'\\') + 1);
@@ -993,7 +1090,7 @@ static void CheckFull() {
             full = r.left <= m.rcMonitor.left && r.top <= m.rcMonitor.top && r.right >= m.rcMonitor.right && r.bottom >= m.rcMonitor.bottom;
     }
     for (HWND t : tiles) if (t && !IsWindow(t)) { Log(L"Tiles were lost, rebuilding"); Rebuild(); break; }
-    fullMon = full ? MonitorFromWindow(f, MONITOR_DEFAULTTONEAREST) : 0; fullscr = full; if (full) CloseAllPanels();
+    fullMon = full ? MonitorFromWindow(f, MONITOR_DEFAULTTONEAREST) : 0; fullscr = full; Boards::sync(); if (full) CloseAllPanels();
     for (HWND t : tiles) if (t) ShowWindow(t, hidden || (full && MonitorFromWindow(t, MONITOR_DEFAULTTONEAREST) == fullMon) ? SW_HIDE : SW_SHOWNOACTIVATE);
 }
 static void Menu(HWND owner, int i) {
@@ -1011,11 +1108,12 @@ static void Menu(HWND owner, int i) {
         add(13, T(L"Закрепить", L"Pin"), folders[i].pinned ? MF_CHECKED : 0); add(3, T(L"Удалить папку", L"Delete folder"));
         AppendMenuW(m, MF_SEPARATOR, 0, 0);
     }
-    HMENU pm = CreatePopupMenu(); const std::wstring pn[] = {T(L"Повседневный", L"Everyday"), T(L"Игровой", L"Gaming"), T(L"Рабочий", L"Work")};
-    for (int k = 0; k < 3; k++) AppendMenuW(pm, MF_STRING | (profile == k ? MF_CHECKED : 0), 50 + k, pn[k].c_str());
+    HMENU pm = CreatePopupMenu(); const std::wstring pn[] = {T(L"Повседневный", L"Everyday"), T(L"Игровой", L"Gaming"), T(L"Рабочий", L"Work"), T(L"Учёба",L"Study"), T(L"Стрим",L"Streaming"), T(L"Минимализм",L"Minimal")};
+    for (int k = 0; k < 6; k++) AppendMenuW(pm, MF_STRING | (profile == k ? MF_CHECKED : 0), 50 + k, pn[k].c_str());
     AppendMenuW(m, MF_POPUP, (UINT_PTR)pm, T(L"Профиль стола", L"Desktop profile").c_str());
     if (i >= 0) { add(41, T(L"Сортировать по типу", L"Sort by type")); add(42, T(L"Сортировать по запуску", L"Sort by last launch"));
         add(43, T(L"Проявлять при наведении", L"Reveal on hover"), Rev(folders[i]) ? MF_CHECKED : 0); add(44, T(L"Только значки", L"Icon only"), Sz(folders[i]) == 4 && folders[i].size != 4 ? MF_CHECKED : 0); }
+    ExtraMenu(m,i);
     add(4, T(L"Новая папка", L"New folder")); add(8, T(L"Поиск", L"Search")); add(9, T(L"Настройки…", L"Settings…")); add(7, T(L"Выход", L"Exit"));
     POINT p; GetCursorPos(&p); SetForegroundWindow(owner);
     int c = Popup(m, p, owner); DestroyMenu(m);
@@ -1031,7 +1129,8 @@ static void Menu(HWND owner, int i) {
         std::wstring n = T(L"Новая папка", L"New folder");
         if (Ask(n)) { folders.push_back({S(160 + (int)folders.size() * 130) , S(60), n, {}}); Changed(); }
     } else if (c == 7) DestroyWindow(mainWnd);
-    else if (c >= 50) SetProfile(c - 50);
+    else if(c>=200)ExtraAction(c,i);
+    else if (c >= 50 && c<56) SetProfile(c - 50);
     else if (c == 42) { auto& v = folders[i].items; std::stable_sort(v.begin(), v.end(), [](const Item& a, const Item& b) { return a.used > b.used; }); Refresh(); }
     else if (c == 43) { folders[i].reveal = !Rev(folders[i]); Changed(); }
     else if (c == 44) { folders[i].only = !(folders[i].only < 0 ? opt[17] : folders[i].only); Changed(); }
@@ -1055,16 +1154,16 @@ static void Menu(HWND owner, int i) {
 static int Hit(LPARAM l) {
     if (Dock()) {
         if (side >= 2) {
-            int x = GET_X_LPARAM(l) - S(8), y = GET_Y_LPARAM(l);
-            if (x < 0 || y < 0 || y >= S(dockCell)) return -1;
-            int slot = x / S(dockCell);
+            int x = GET_X_LPARAM(l) - dockPad, y = GET_Y_LPARAM(l);
+            if (x < 0 || y < 0 || y >= dockCell) return -1;
+            int slot = x / dockCell;
             if (dockBack && slot == 0) return -2;
             int n = viewOffset + slot - (dockBack ? 1 : 0);
             return n >= viewOffset && n < (int)view.size() && n < viewOffset + visibleRows ? n : -1;
         }
-        int x = GET_X_LPARAM(l), y = GET_Y_LPARAM(l) - S(8);
-        if (x < 0 || x >= S(dockCell) || y < 0) return -1;
-        int slot = y / S(dockCell);
+        int x = GET_X_LPARAM(l), y = GET_Y_LPARAM(l) - dockPad;
+        if (x < 0 || x >= dockCell || y < 0) return -1;
+        int slot = y / dockCell;
         if (dockBack && slot == 0) return -2;
         int n = viewOffset + slot - (dockBack ? 1 : 0);
         return n >= viewOffset && n < (int)view.size() && n < viewOffset + visibleRows ? n : -1;
@@ -1089,24 +1188,76 @@ static void ShowTip(const std::wstring& t, int x, int y) {
 static void ActivateItem(int n) {
     if (n < 0 || n >= (int)view.size()) return; Ref r = view[n];
     if (r.i < 0) { open_ = r.g; query.clear(); viewOffset = 0; hoverZone = -1; Show(); return; }
-    Item& it = folders[r.g].items[r.i]; it.used = _time64(0); Save(); std::wstring path = it.path; ClosePanel();
+    Item& it = folders[r.g].items[r.i]; it.used = _time64(0); Boards::remember(it.path); Save(); std::wstring path = it.path; ClosePanel();
     if ((INT_PTR)ShellExecuteW(0, 0, path.c_str(), 0, 0, SW_SHOWNORMAL) <= 32) { Log(L"Launch failed: " + path); UiBox(mainWnd, (T(L"Не удалось открыть:\n", L"Cannot open:\n") + path).c_str(), L"Desktop Folders", MB_ICONWARNING); }
 }
 #define DF_REPO L"qveske/DesktopFolders"  /* GitHub repository whose releases carry the installer */
-static bool NewerThan(const std::wstring& tag) {
-    auto parse = [](std::wstring s, int* v) { if (!s.empty() && (s[0] == L'v' || s[0] == L'V')) s.erase(0, 1); v[0] = v[1] = v[2] = 0; swscanf(s.c_str(), L"%d.%d.%d", &v[0], &v[1], &v[2]); };
-    int a[3], b[3]; parse(tag, a); parse(DF_VERSION, b); for (int k = 0; k < 3; k++) if (a[k] != b[k]) return a[k] > b[k]; return false;
+static bool VersionParts(std::wstring text,int* v){
+    if(!text.empty()&&(text[0]==L'v'||text[0]==L'V'))text.erase(0,1);
+    size_t i=0;
+    auto number=[&](int& n){
+        n=0;size_t start=i;
+        while(i<text.size()&&text[i]>=L'0'&&text[i]<=L'9'){
+            if(i-start>=7)return false;
+            n=10*n+(text[i++]-L'0');
+        }
+        return i>start;
+    };
+    for(int k=0;k<3;k++){
+        if(k&&(i>=text.size()||text[i++]!=L'.'))return false;
+        if(!number(v[k]))return false;
+    }
+    v[3]=2;v[4]=0;if(i==text.size())return true;
+    if(text.compare(i,6,L"-beta.")==0){v[3]=0;i+=6;}
+    else if(text.compare(i,4,L"-rc.")==0){v[3]=1;i+=4;}
+    else return false;
+    return number(v[4])&&i==text.size();
+}
+static bool NewerThan(const std::wstring& tag,const std::wstring& current=DF_VERSION){
+    int a[5],b[5];if(!VersionParts(tag,a)||!VersionParts(current,b))return false;
+    for(int k=0;k<5;k++)if(a[k]!=b[k])return a[k]>b[k];
+    return false;
 }
 static DWORD WINAPI UpdateThread(LPVOID manual) {
+    const bool beta=(INT_PTR(manual)&2)!=0;
     HINTERNET ses = WinHttpOpen(L"DesktopFolders/" DF_VERSION, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, 0, 0, 0), con = ses ? WinHttpConnect(ses, L"api.github.com", INTERNET_DEFAULT_HTTPS_PORT, 0) : 0;
-    HINTERNET req = con ? WinHttpOpenRequest(con, L"GET", L"/repos/" DF_REPO L"/releases/latest", 0, 0, 0, WINHTTP_FLAG_SECURE) : 0; std::string body;
-    if (req && WinHttpSendRequest(req, L"Accept: application/vnd.github+json\r\n", (DWORD)-1, 0, 0, 0, 0) && WinHttpReceiveResponse(req, 0)) { DWORD n = 0; char buf[4096]; while (WinHttpReadData(req, buf, sizeof buf, &n) && n) body.append(buf, n); }
+    HINTERNET req = con ? WinHttpOpenRequest(con, L"GET", beta?L"/repos/" DF_REPO L"/releases?per_page=20":L"/repos/" DF_REPO L"/releases/latest", 0, 0, 0, WINHTTP_FLAG_SECURE) : 0; std::string body;
+    if (req && WinHttpSendRequest(req, L"Accept: application/vnd.github+json\r\n", (DWORD)-1, 0, 0, 0, 0) && WinHttpReceiveResponse(req, 0)) { DWORD n = 0; char buf[4096]; while (WinHttpReadData(req, buf, sizeof buf, &n) && n) {body.append(buf,n);if(body.size()>4194304){body.clear();break;}} }
     if (req) WinHttpCloseHandle(req); if (con) WinHttpCloseHandle(con); if (ses) WinHttpCloseHandle(ses);
+    // GitHub may include JSON whitespace outside string literals.
+    bool quoted=false,escaped=false;size_t out=0;
+    for(char ch:body){
+        if(!quoted&&(ch==' '||ch=='\t'||ch=='\n'||ch=='\r'))continue;
+        body[out++]=ch;
+        if(escaped){escaped=false;continue;}
+        if(quoted&&ch=='\\')escaped=true;
+        if(ch=='"')quoted=!quoted;
+    }
+    body.resize(out);
     auto field = [&](const char* key, size_t from) { std::string k = std::string("\"") + key + "\":\""; size_t a = body.find(k, from); if (a == std::string::npos) return std::string(); a += k.size(); return body.substr(a, body.find('"', a) - a); };
-    std::string tag = field("tag_name", 0), url; for (size_t p = 0; (p = body.find("\"browser_download_url\":\"", p)) != std::string::npos; p += 10) { std::string u = field("browser_download_url", p); if (u.find("Setup") != std::string::npos && u.size() > 4 && u.compare(u.size() - 4, 4, ".exe") == 0) { url = u; break; } }
-    auto* res = new std::wstring(std::wstring(tag.begin(), tag.end()) + L"|" + std::wstring(url.begin(), url.end())); PostMessageW(mainWnd, WM_APP + 8, (WPARAM)manual, (LPARAM)res); return 0;
+    std::string tag = field("tag_name", 0), url, sha; for (size_t p = 0; (p = body.find("\"browser_download_url\":\"", p)) != std::string::npos; p += 10) { std::string u = field("browser_download_url", p); if (u.find("Setup") != std::string::npos && u.size() > 4 && u.compare(u.size() - 4, 4, ".exe") == 0) url = u; else if (u.find("Setup") != std::string::npos && u.size() > 7 && u.compare(u.size() - 7, 7, ".sha256") == 0) sha = u; }
+    if(beta){
+        std::wstring newest=L"0.0.0";
+        for(size_t p=0;(p=body.find("\"tag_name\":\"",p))!=body.npos;p+=11){
+            auto raw=field("tag_name",p);std::wstring candidate(raw.begin(),raw.end());
+            if(NewerThan(candidate,newest))newest=candidate;
+        }
+        tag=newest==L"0.0.0"?"":std::string(newest.begin(),newest.end());
+        url.clear();sha.clear();
+    }
+    auto* res = new std::wstring(std::wstring(tag.begin(), tag.end()) + L"|" + std::wstring(url.begin(), url.end()) + L"|" + std::wstring(sha.begin(), sha.end())); PostMessageW(mainWnd, WM_APP + 8, (WPARAM)manual, (LPARAM)res); return 0;
 }
-static void CheckUpdates(bool manual) { HANDLE h = CreateThread(0, 0, UpdateThread, (LPVOID)(INT_PTR)manual, 0, 0); if (h) CloseHandle(h); }
+static bool FileSha256(const std::wstring& path, std::string& hex) {
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, 0, 0); if (f == INVALID_HANDLE_VALUE) return false;
+    HCRYPTPROV prov = 0; HCRYPTHASH h = 0; bool ok = false;
+    if (CryptAcquireContextW(&prov, 0, 0, PROV_RSA_AES, CRYPT_VERIFYCONTEXT) && CryptCreateHash(prov, CALG_SHA_256, 0, 0, &h)) {
+        static BYTE buf[65536]; DWORD n = 0; ok = true; while (ReadFile(f, buf, sizeof buf, &n, 0) && n) if (!CryptHashData(h, buf, n, 0)) { ok = false; break; }
+        BYTE d[32]; DWORD len = 32; hex.clear();
+        if (ok && CryptGetHashParam(h, HP_HASHVAL, d, &len, 0) && len == 32) { char t[3]; for (int k = 0; k < 32; k++) { sprintf(t, "%02x", d[k]); hex += t; } } else ok = false;
+    }
+    if (h) CryptDestroyHash(h); if (prov) CryptReleaseContext(prov, 0); CloseHandle(f); return ok;
+}
+static void CheckUpdates(bool manual) { HANDLE h = CreateThread(0, 0, UpdateThread, (LPVOID)(INT_PTR)(int(manual)+(Actions::setting(L"Beta")==L"1"?2:0)), 0, 0); if (h) CloseHandle(h); }
 static int ZoneAt(HWND w, LPARAM lp) {  // 0 title, 1 plus, 2 back, 10 + n item
     if (open_ < 0 || open_ >= (int)folders.size()) return -1; RECT cr; GetClientRect(w, &cr); int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
     if (!Dock() && y < S(HEAD)) { const Group& f = folders[open_]; if (f.parent > -3) { if (x > cr.right - S(50)) return 1; if (x < S(50)) return f.parent >= 0 ? 2 : -1; if (query.empty()) return 0; } return -1; }
@@ -1151,10 +1302,12 @@ static LRESULT CALLBACK Proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     }
     bool tile = !wcscmp(cls, L"DFTile"), isPanel = !wcscmp(cls, L"DFPanel");
     int i = tile ? (int)GetWindowLongPtrW(w, GWLP_USERDATA) : open_;
-    if (msg == WM_CTLCOLOREDIT && (HWND)lp == renameEdit) { SetTextColor((HDC)wp, editFg); SetBkColor((HDC)wp, editBg); return (LRESULT)editBrush; }
+    if(w==activeDropOwner&&((msg==WM_ACTIVATE&&LOWORD(wp)==WA_INACTIVE)||
+        (msg==WM_ACTIVATEAPP&&!wp)||(msg==WM_SIZE&&wp==SIZE_MINIMIZED)||
+        (msg==WM_SHOWWINDOW&&!wp)||msg==WM_DESTROY||msg==WM_CANCELMODE))EndMenu();
     if (msg == WM_MEASUREITEM) { MeasureItem((MEASUREITEMSTRUCT*)lp); return TRUE; }
     if (msg == WM_DRAWITEM) { auto d = (DRAWITEMSTRUCT*)lp; if (d->CtlType == ODT_MENU) DrawItem(d); else UiDraw(d); return TRUE; }
-    if (msg == WM_COMMAND && lp && HIWORD(wp) == BN_CLICKED) UiClick((HWND)lp);
+    if (msg == WM_COMMAND && lp && HIWORD(wp) == BN_CLICKED) {UiClick((HWND)lp);if(!IsWindow(w))return 0;}
     if (msg == WM_ERASEBKGND && !wcscmp(cls, L"DFSet")) {
         RECT r{}; GetClientRect(w, &r);
         FillRect((HDC)wp, &r, Back());
@@ -1268,7 +1421,7 @@ static LRESULT CALLBACK Proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     } else if (isPanel && i >= 0) {
         if (msg == WM_MOUSEWHEEL) { bool pg = opt[18] && !Dock(); int page = Dock() ? 1 : pg ? cols * visibleRows : cols; int mx = max(0, pg ? ((int)view.size() - 1) / page * page : (((int)view.size() + page - 1) / page - visibleRows) * page); viewOffset = max(0, min(mx, viewOffset + (GET_WHEEL_DELTA_WPARAM(wp) < 0 ? page : -page))); Show(); return 0; }
         if (msg == WM_CHAR && wp == VK_RETURN && !query.empty() && !view.empty() && view[0].i >= 0) {
-            Item& it = folders[view[0].g].items[view[0].i]; it.used = _time64(0); Save(); std::wstring path = it.path; ClosePanel();
+            Item& it = folders[view[0].g].items[view[0].i]; it.used = _time64(0); Boards::remember(it.path); Save(); std::wstring path = it.path; ClosePanel();
             if ((INT_PTR)ShellExecuteW(0, 0, path.c_str(), 0, 0, SW_SHOWNORMAL) <= 32) { Log(L"Launch failed: " + path); UiBox(mainWnd, (T(L"Не удалось открыть:\n", L"Cannot open:\n") + path).c_str(), L"Desktop Folders", MB_ICONWARNING); }
             return 0;
         }
@@ -1312,7 +1465,7 @@ static LRESULT CALLBACK Proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
                     bool onDesktop = list && !onFolderSurface && (under == list || IsChild(list, under) || under == desktopView || under == desktopHost);
                     if (onDesktop) {
                         Item it = sourceItems[a.i];
-                        if ((it.hid || In(it.path, Storage())) ? Release(sourceItems[a.i]) : !PutOnDesktop(it.path, it.title).empty()) { sourceItems.erase(sourceItems.begin() + a.i); Save(); Show(); }
+                        if ((it.hid || In(it.path, Storage())) ? Release(sourceItems[a.i]) : (DesktopOrigin(it.path)||!PutOnDesktop(it.path, it.title).empty())) { sourceItems.erase(sourceItems.begin() + a.i); Save(); Show(); }
                     }
                     return 0;
                 }
@@ -1332,7 +1485,7 @@ static LRESULT CALLBACK Proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             else if (Dock() && view.empty() && !dockBack) { ClosePanel(); AddDialog(i); }
             else if (n >= 0 && view[n].i < 0) { open_ = view[n].g; query.clear(); viewOffset = 0; hoverZone = -1; Show(); }
             else if (n >= 0) {
-                Item& used = folders[view[n].g].items[view[n].i]; used.used = _time64(0); Save(); std::wstring p = used.path; if (opt[4] && !folders[i].pinned) ClosePanel();
+                Item& used = folders[view[n].g].items[view[n].i]; used.used = _time64(0); Boards::remember(used.path); Save(); std::wstring p = used.path; if (opt[4] && !folders[i].pinned) ClosePanel();
                 if ((INT_PTR)ShellExecuteW(0, 0, p.c_str(), 0, 0, SW_SHOWNORMAL) <= 32)
                     Log(L"Launch failed: " + p), UiBox(mainWnd, (T(L"Не удалось открыть:\n", L"Cannot open:\n") + p).c_str(), L"Desktop Folders", MB_ICONWARNING);
             }
@@ -1367,13 +1520,31 @@ static LRESULT CALLBACK Proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         }
     } else if (w == mainWnd) {
         if (msg == WM_APP && (lp == WM_RBUTTONUP || lp == WM_LBUTTONUP)) { Menu(w, -1); return 0; }
-        if (msg == WM_HOTKEY) { if (wp == 0) Search(); else { hidden = !hidden; if (hidden) CloseAllPanels(); for (HWND t : tiles) if (t) ShowWindow(t, hidden || fullscr ? SW_HIDE : SW_SHOWNOACTIVATE); } return 0; }
+        if(msg==WM_APP+10){
+            POINT pt{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
+            auto rects=DesktopIconRects();if(rects.empty()&&ListMsg(DesktopListView(),LVM_GETITEMCOUNT,0,0))return 0;
+            for(auto& r:rects)if(PtInRect(&r,pt))return 0;
+            PostMessageW(w,WM_HOTKEY,1,0);return 0;
+        }
+        if(msg==WM_TIMER&&wp==62){
+            CpuSample();TrimIcons(192);static bool autoHidden=false;LASTINPUTINFO info{sizeof info};
+            if(!Actions::presenting&&GetLastInputInfo(&info)){
+                DWORD idle=GetTickCount()-info.dwTime;
+                if(autoHidden&&(!opt[22]||idle<60000)){if(hidden)SendMessageW(w,WM_HOTKEY,1,0);autoHidden=false;}
+                else if(opt[22]&&idle>=60000&&!hidden&&!setWnd&&!fullscr){SendMessageW(w,WM_HOTKEY,1,0);autoHidden=true;}
+            }return 0;
+        }
+        if (msg == WM_HOTKEY) {
+            if(wp==4){Actions::present(!Actions::presenting);return 0;}
+            if(Actions::presenting&&wp==1){Actions::present(false);return 0;}
+            if (wp == 3){ ExtraAction(208,-1);return 0; }if (wp == 0) Search(); else { hidden = !hidden; Boards::sync(); if (hidden) CloseAllPanels(); for (HWND t : tiles) if (t) ShowWindow(t, hidden || fullscr ? SW_HIDE : SW_SHOWNOACTIVATE); } return 0; }
+        if(msg==WM_POWERBROADCAST && wp==PBT_APMRESUMEAUTOMATIC){SetTimer(w,30,1200,0);PostMessageW(w,taskbarMsg,0,0);}
         if (msg == WM_DISPLAYCHANGE || (msg == WM_SETTINGCHANGE && (wp == SPI_SETWORKAREA || wp == 0x009E))) {
             KillTimer(w, 30); KillTimer(w, 31); SetTimer(w, 30, 1200, 0); return 0;
         }
         if (msg == WM_TIMER && (wp == 30 || wp == 31)) {
             KillTimer(w, (UINT_PTR)wp);
-            std::wstring sig = MonitorSignature(); if (sig != lastSignature) { lastSignature = sig; Rebuild(); }
+            std::wstring sig = MonitorSignature(); if (sig != lastSignature) { Layout(lastSignature,false); lastSignature = sig; Layout(sig,true); Rebuild(); Save(); }
             if (wp == 30) SetTimer(w, 31, 700, 0);
             return 0;
         }
@@ -1389,17 +1560,47 @@ static LRESULT CALLBACK Proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             if (msg == WM_APP + 5) { DWORD pid = 0; GetWindowThreadProcessId(GetForegroundWindow(), &pid); if (pid != GetCurrentProcessId()) AutoCollapse(); } SetTimer(w, 9, 700, 0); return 0; }  // wait out transient windows
         if (msg == WM_TIMER && wp == 51) { KillTimer(w, 51); CheckUpdates(false); return 0; }
         if (msg == WM_APP + 8) {
-            std::unique_ptr<std::wstring> res((std::wstring*)lp); size_t bar = res->find(L'|'); std::wstring tag = res->substr(0, bar), url = bar == std::wstring::npos ? L"" : res->substr(bar + 1); bool manual = wp != 0;
+            std::unique_ptr<std::wstring> res((std::wstring*)lp); std::vector<std::wstring> part(1); for (wchar_t ch : *res) { if (ch == L'|') part.emplace_back(); else part.back() += ch; } part.resize(3);
+            std::wstring tag = part[0], url = part[1], shaUrl = part[2]; bool manual=(wp&1)!=0;
             if (tag.empty()) { if (manual) UiBox(mainWnd, T(L"Не удалось проверить обновления. Проверьте подключение к интернету.", L"Could not check for updates. Check your internet connection.").c_str(), L"Desktop Folders", MB_ICONWARNING); return 0; }
             if (!NewerThan(tag)) { if (manual) UiBox(mainWnd, T(L"У вас последняя версия.", L"You have the latest version.").c_str(), L"Desktop Folders", MB_ICONINFORMATION); return 0; }
-            if (UiBox(mainWnd, (T(L"Доступна новая версия: ", L"A new version is available: ") + tag + T(L"\n\nСкачать и установить сейчас?", L"\n\nDownload and install now?")).c_str(), L"Desktop Folders", MB_YESNO) != IDYES) return 0;
+            if(wp&2){
+                if(!manual&&Boards::read(L"Update",L"skip")==tag)return 0;
+                int answer=MessageBoxW(mainWnd,(tag+T(L" · Открыть страницу релиза? Нет — пропустить.",L" · Open release page? No skips this version.")).c_str(),L"Desktop Folders",MB_YESNOCANCEL);
+                if(answer==IDYES)ShellExecuteW(0,L"open",(L"https://github.com/" DF_REPO L"/releases/tag/"+tag).c_str(),0,0,SW_SHOW);
+                if(answer==IDNO)Boards::write(L"Update",L"skip",tag);
+                return 0;
+            }
+            if(portable){ShellExecuteW(0,L"open",L"https://github.com/qveske/DesktopFolders/releases/latest",0,0,SW_SHOW);return 0;}
+            if(!manual&&Boards::read(L"Update",L"skip")==tag)return 0;
+            int decision=MessageBoxW(mainWnd, (T(L"Доступна новая версия: ", L"A new version is available: ") + tag + T(L"\n\nДа — установить, нет — пропустить версию, отмена — позже.", L"\n\nYes: install, No: skip version, Cancel: later.")).c_str(), L"Desktop Folders", MB_YESNOCANCEL);
+            if(decision==IDNO)Boards::write(L"Update",L"skip",tag);
+            if(decision!=IDYES)return 0;
             wchar_t tmp[MAX_PATH]; GetTempPathW(MAX_PATH, tmp); std::wstring file = std::wstring(tmp) + L"DesktopFolders-Update.exe";
-            if (!url.empty() && URLDownloadToFileW(0, url.c_str(), file.c_str(), 0, 0) == S_OK) ShellExecuteW(0, L"open", file.c_str(), 0, 0, SW_SHOWNORMAL);
-            else ShellExecuteW(0, L"open", L"https://github.com/" DF_REPO L"/releases/latest", 0, 0, SW_SHOWNORMAL);
+            bool started = false;
+            std::wstring expected=L"https://github.com/" DF_REPO L"/releases/download/"+tag+L"/DesktopFolders-Setup-"+tag.substr(tag[0]==L'v');
+            if (url==expected+L".exe" && shaUrl==expected+L".sha256") {
+                std::wstring shaFile = std::wstring(tmp) + L"DesktopFolders-Update.sha256"; std::string want, got;
+                if (URLDownloadToFileW(0, shaUrl.c_str(), shaFile.c_str(), 0, 0) == S_OK) { FILE* sf = _wfopen(shaFile.c_str(), L"rb"); if (sf) { char b[80] = {}; size_t n = fread(b, 1, 64, sf); fclose(sf); want.assign(b, n); } DeleteFileW(shaFile.c_str()); }
+                for (auto& ch : want) ch = (char)tolower((unsigned char)ch);
+                if (want.size() == 64 && URLDownloadToFileW(0, url.c_str(), file.c_str(), 0, 0) == S_OK && FileSha256(file, got)) {
+                    if (got == want) { Save(); if(CopyFileW(cfg.c_str(),(cfg+L".pre-update").c_str(),FALSE))
+                        started=(INT_PTR)ShellExecuteW(0,L"open",file.c_str(),0,0,SW_SHOWNORMAL)>32; }
+                    else { DeleteFileW(file.c_str()); Log(L"Update rejected: checksum mismatch"); UiBox(mainWnd, T(L"Контрольная сумма скачанного файла не совпала. Установка отменена.", L"The downloaded file failed the checksum test. Installation cancelled.").c_str(), L"Desktop Folders", MB_ICONWARNING); started = true; }
+                }
+            }
+            if (!started) ShellExecuteW(0, L"open", L"https://github.com/" DF_REPO L"/releases/latest", 0, 0, SW_SHOWNORMAL);  // no checksum available: let the user download it themselves
             return 0;
         }
         if (msg == WM_TIMER && wp == 50) {
             KillTimer(w, 50);
+            int lang=MessageBoxW(w,L"Русский — Да / English — No / Skip — Cancel",L"Desktop Folders   ·   1 / 4",MB_YESNOCANCEL);
+            if(lang==IDCANCEL)return 0;
+            ru=lang==IDYES;
+            int look=MessageBoxW(w,T(L"Да — стекло, нет — минимализм. Отмена оставит текущую тему.",L"Yes for glass, No for minimal. Cancel keeps your theme.").c_str(),L"Desktop Folders   ·   2 / 4",MB_YESNOCANCEL);
+            if(look!=IDCANCEL)opt[0]=look==IDYES?5:3;
+            Changed();
+            MessageBoxW(w,T(L"Правый клик по папке → Открыть виджет. В меню трея доступны фильтры, профили и темы.",L"Right-click a folder to open a widget. Use the tray menu for filters, profiles and themes.").c_str(),L"Desktop Folders   ·   3 / 4",MB_OK);
             if (UiBox(mainWnd, T(L"Добро пожаловать в Desktop Folders!\n\nПеретащите ярлыки и файлы на папку, чтобы собрать их вместе. Нажмите на папку, чтобы открыть её. Правый клик открывает меню действий.\n\nПоказать список жестов и горячих клавиш?", L"Welcome to Desktop Folders!\n\nDrop shortcuts and files onto a folder to collect them. Click a folder to open it. Right-click opens the actions menu.\n\nShow the list of gestures and shortcuts?").c_str(), L"Desktop Folders", MB_YESNO) == IDYES) HelpWindow();
             return 0;
         }
@@ -1413,22 +1614,28 @@ static LRESULT CALLBACK Proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             APPBARDATA ab{sizeof ab, w, WM_APP + 3}; SHAppBarMessage(ABM_NEW, &ab);  // only for fullscreen notifications
             Tray(); Rebuild(); return 0;
         }
-        if (msg == WM_DESTROY) { if (desktopMouseHook) { UnhookWindowsHookEx(desktopMouseHook); desktopMouseHook = nullptr; } APPBARDATA ab{sizeof ab, w}; SHAppBarMessage(ABM_REMOVE, &ab); NOTIFYICONDATAW n{sizeof n, w, 1}; Shell_NotifyIconW(NIM_DELETE, &n); PostQuitMessage(0); }
+        if (msg == WM_DESTROY) { Actions::present(false); Boards::closeAll(); if (desktopMouseHook) { UnhookWindowsHookEx(desktopMouseHook); desktopMouseHook = nullptr; } APPBARDATA ab{sizeof ab, w}; SHAppBarMessage(ABM_REMOVE, &ab); NOTIFYICONDATAW n{sizeof n, w, 1}; Shell_NotifyIconW(NIM_DELETE, &n); PostQuitMessage(0); }
     }
     else if (!wcscmp(cls, L"DFSet") && msg == WM_COMMAND) { SettingsCommand(LOWORD(wp)); return 0; }
     else if (w == setWnd && msg == WM_DESTROY) setWnd = 0;
     if (msg == WM_DROPFILES && i >= 0) {
         HDROP d = (HDROP)wp; wchar_t f[MAX_PATH];
-        for (UINT k = 0, n = DragQueryFileW(d, -1, 0, 0); k < n; k++) if (DragQueryFileW(d, k, f, MAX_PATH)) AddPath(i, f);
+        for (UINT k = 0, n = DragQueryFileW(d, -1, 0, 0); k < n; k++) if (DragQueryFileW(d, k, f, MAX_PATH)) AddPath(i, f,true);
         DragFinish(d); Refresh(); return 0;
     }
     return DefWindowProcW(w, msg, wp, lp);
 }
+static const ULONGLONG gStartTick = GetTickCount64();
 int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
     if (wcsstr(GetCommandLineW(), L"--release-all")) {  // used by the uninstaller: shows every hidden desktop original again
-        CoInitialize(0); wchar_t appdata[MAX_PATH]; SHGetFolderPathW(0, CSIDL_APPDATA, 0, 0, appdata); std::wstring dir = std::wstring(appdata) + L"\DesktopFolders";
-        for (int n = 0; n < 3; n++) { cfg = ConfigFile(dir, n); if (LoadFile(cfg)) { for (auto& f : folders) for (auto& it : f.items) Release(it); Save(); } }
-        return 0;
+        CoInitialize(0); wchar_t appdata[MAX_PATH]; SHGetFolderPathW(0, CSIDL_APPDATA, 0, 0, appdata); std::wstring dir = DataRoot();
+        HANDLE guard=CreateMutexW(nullptr,TRUE,L"DesktopFolders.Single");
+        if(!guard||GetLastError()==ERROR_ALREADY_EXISTS)return 2;
+        bool ok=true; for (int n = 0; n < 6; n++) { cfg = ConfigFile(dir, n); if (LoadFile(cfg)||LoadFile(cfg+L".bak")) { for (auto& f : folders) for (auto& it : f.items) if(!Release(it))ok=false; Save(); }
+            else if(GetFileAttributesW(cfg.c_str())!=INVALID_FILE_ATTRIBUTES)ok=false;
+            if(!RecoverLog(cfg,false))ok=false;
+        }
+        return ok?0:2;
     }
     HANDLE mtx = CreateMutexW(0, TRUE, L"DesktopFolders.Single");
     if (GetLastError() == ERROR_ALREADY_EXISTS && wcsstr(GetCommandLineW(), L"--restart")) for (int k = 0; k < 50 && GetLastError() == ERROR_ALREADY_EXISTS; k++) { CloseHandle(mtx); Sleep(100); mtx = CreateMutexW(0, TRUE, L"DesktopFolders.Single"); }
@@ -1436,22 +1643,31 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
     if (auto setCtx = (BOOL(WINAPI*)(HANDLE))(void*)GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetProcessDpiAwarenessContext")) setCtx((HANDLE)-4); else SetProcessDPIAware(); CoInitialize(0); ULONG_PTR tok; GdiplusStartupInput in; GdiplusStartup(&tok, &in, 0);
     HDC dc = GetDC(0); dpi = GetDeviceCaps(dc, LOGPIXELSX) / 96.f; ReleaseDC(0, dc);
     wchar_t app[MAX_PATH]; SHGetFolderPathW(0, CSIDL_APPDATA, 0, 0, app);
-    std::wstring dir = std::wstring(app) + L"\\DesktopFolders"; CreateDirectoryW(dir.c_str(), 0); DWORD pv = 0, len = sizeof pv; RegGetValueW(HKEY_CURRENT_USER, L"Software\\DesktopFolders", L"Profile", RRF_RT_REG_DWORD, 0, &pv, &len);
-    profile = pv < 3 ? pv : 0; cfg = ConfigFile(dir, profile);
+    std::wstring dir = DataRoot(); CreateDirectoryW(dir.c_str(), 0); DWORD pv = 0, len = sizeof pv; RegGetValueW(HKEY_CURRENT_USER, L"Software\\DesktopFolders", L"Profile", RRF_RT_REG_DWORD, 0, &pv, &len);
+    if(portable)pv=GetPrivateProfileIntW(L"App",L"Profile",0,(dir+L"\\local.ini").c_str());
+    profile = pv < 6 ? pv : 0; cfg = ConfigFile(dir, profile);
     SetUnhandledExceptionFilter([](EXCEPTION_POINTERS* e) -> LONG {
         Log(L"Crash, code " + std::to_wstring(e->ExceptionRecord->ExceptionCode));
-        DWORD last = 0, len = sizeof last, now = (DWORD)_time64(0); RegGetValueW(HKEY_CURRENT_USER, L"Software\DesktopFolders", L"LastCrash", RRF_RT_REG_DWORD, 0, &last, &len);
-        if (now - last > 120) { RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\DesktopFolders", L"LastCrash", REG_DWORD, &now, sizeof now); wchar_t exe[MAX_PATH]; GetModuleFileNameW(0, exe, MAX_PATH); ShellExecuteW(0, 0, exe, L"--restart", 0, SW_SHOWNORMAL); }
+        DWORD last = 0, len = sizeof last, now = (DWORD)_time64(0); RegGetValueW(HKEY_CURRENT_USER, L"Software\\DesktopFolders", L"LastCrash", RRF_RT_REG_DWORD, 0, &last, &len);
+        if (!portable && now - last > 120) { RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\DesktopFolders", L"LastCrash", REG_DWORD, &now, sizeof now); wchar_t exe[MAX_PATH]; GetModuleFileNameW(0, exe, MAX_PATH); ShellExecuteW(0, 0, exe, L"--restart", 0, SW_SHOWNORMAL); }
         return EXCEPTION_EXECUTE_HANDLER; });
     ru = PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_RUSSIAN;
     if (!LoadFile(cfg) && !LoadFile(cfg + L".bak")) {
         if (GetFileAttributesW(cfg.c_str()) != INVALID_FILE_ATTRIBUTES) Log(L"Config is damaged, a copy was kept"), CopyFileW(cfg.c_str(), (cfg + L".broken").c_str(), FALSE);
         folders = {{S(160), S(60), T(L"Игры", L"Games"), {}}};
     }
+    if(!wcsstr(GetCommandLineW(),L"--safe")&&GetFileAttributesW(cfg.c_str())!=INVALID_FILE_ATTRIBUTES){
+        auto snapshot=cfg+L".before-1.0.0";
+        if(CopyFileW(cfg.c_str(),snapshot.c_str(),TRUE)){
+            CopyFileW((cfg+L".views.ini").c_str(),(snapshot+L".views.ini").c_str(),TRUE);
+            Save();
+        }
+    }
+    if(wcsstr(GetCommandLineW(),L"--safe")){std::fill(opt+24,opt+35,0);opt[0]=3;opt[3]=0;opt[13]=1;opt[20]=1;for(auto& g:folders)g.theme=-1;}
     WNDCLASSW c{}; c.lpfnWndProc = Proc; c.hInstance = h; c.hIcon = LoadIconW(h, MAKEINTRESOURCEW(1));
     if (auto mode = (int(WINAPI*)(int))(void*)GetProcAddress(LoadLibraryW(L"uxtheme.dll"), MAKEINTRESOURCEA(135))) mode(2); c.hCursor = LoadCursorW(0, IDC_ARROW);
     for (auto n : {L"DFMain", L"DFTile", L"DFPanel"}) { c.lpszClassName = n; RegisterClassW(&c); }
-    INITCOMMONCONTROLSEX ic{sizeof ic, ICC_HOTKEY_CLASS}; InitCommonControlsEx(&ic);
+    INITCOMMONCONTROLSEX ic{sizeof ic, ICC_HOTKEY_CLASS|ICC_LISTVIEW_CLASSES}; InitCommonControlsEx(&ic);
     c.lpszClassName = L"DFSet"; c.hbrBackground = Back(); RegisterClassW(&c);
     c.lpszClassName = L"DFAsk"; c.hbrBackground = Back(); RegisterClassW(&c);
     WNDCLASSW mc{}; mc.lpfnWndProc = MarqueeWndProc; mc.hInstance = h; mc.hCursor = LoadCursorW(nullptr, IDC_ARROW); mc.lpszClassName = L"DFMarquee"; RegisterClassW(&mc);
@@ -1465,14 +1681,23 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
     taskbarMsg = RegisterWindowMessageW(L"TaskbarCreated");
     mainWnd = CreateWindowExW(WS_EX_TOOLWINDOW, L"DFMain", L"Desktop Folders", WS_POPUP, 0, 0, 0, 0, 0, 0, h, 0);
     panel = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_ACCEPTFILES, L"DFPanel", L"", WS_POPUP, 0, 0, 0, 0, 0, 0, h, 0); slots[0].panel = panel;
-    lastSignature = MonitorSignature(); SendMessageW(mainWnd, taskbarMsg, 0, 0);
-    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\DesktopFolders", L"FirstRun", RRF_RT_REG_DWORD, 0, 0, 0)) { DWORD one = 1; RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\DesktopFolders", L"FirstRun", REG_DWORD, &one, sizeof one); SetTimer(mainWnd, 50, 900, 0); }
-    if (!opt[20]) SetTimer(mainWnd, 51, 6000, 0);
+    lastSignature = MonitorSignature(); if(!wcsstr(GetCommandLineW(),L"--safe"))Boards::restore(); SendMessageW(mainWnd, taskbarMsg, 0, 0);
+    if (!portable && !wcsstr(GetCommandLineW(),L"--safe") && RegGetValueW(HKEY_CURRENT_USER, L"Software\\DesktopFolders", L"FirstRun", RRF_RT_REG_DWORD, 0, 0, 0)) { DWORD one = 1; RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\DesktopFolders", L"FirstRun", REG_DWORD, &one, sizeof one); SetTimer(mainWnd, 50, 900, 0); }
+    if(Actions::setting(L"RestoreIcons")==L"1"){
+        if(HWND v=DesktopListView()){ShowWindowAsync(v,SW_SHOWNOACTIVATE);Actions::put(L"RestoreIcons",L"0");}
+    }
+    if(!Actions::safe()){if(GetFileAttributesW(cfg.c_str())==INVALID_FILE_ATTRIBUTES)Save();StartHistory();}
+    if(!RegisterHotKey(mainWnd,4,MOD_NOREPEAT|MOD_CONTROL|MOD_ALT,'P'))Log(L"Ctrl+Alt+P unavailable");
+    SetTimer(mainWnd,62,1000,0);
+    if (!portable && !opt[20]) SetTimer(mainWnd, 51, 6000, 0);
     desktopMouseHook = SetWindowsHookExW(WH_MOUSE_LL, DesktopMouseProc, h, 0);
     if (!desktopMouseHook) Log(L"Could not install desktop selection mouse hook");
     SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, 0, [](HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD) { PostMessageW(mainWnd, WM_APP + 5, 0, 0); }, 0, 0, WINEVENT_OUTOFCONTEXT);
     PIDLIST_ABSOLUTE deskId = 0; SHGetSpecialFolderLocation(0, CSIDL_DESKTOPDIRECTORY, &deskId);
     SHChangeNotifyEntry ne{deskId, FALSE}; SHChangeNotifyRegister(mainWnd, SHCNRF_ShellLevel | SHCNRF_NewDelivery, SHCNE_CREATE, WM_APP + 4, 1, &ne); Hotkeys(false);
-    MSG m; while (GetMessageW(&m, 0, 0, 0) > 0) { if (setWnd && IsDialogMessageW(setWnd, &m)) continue; TranslateMessage(&m); DispatchMessageW(&m); }
-    GdiFlush(); GdiplusShutdown(tok); return 0;
+    Log(L"Started " + std::to_wstring(gStartTick / 1000) + L" s after Windows boot; own start-up took " + std::to_wstring(GetTickCount64() - gStartTick) + L" ms");
+    MSG m; while (GetMessageW(&m, 0, 0, 0) > 0) { if(m.message==WM_TIMER&&m.hwnd==mainWnd&&m.wParam==62)Actions::update();
+        if(m.message==WM_KEYDOWN&&editGroup<0&&open_>=0&&(GetKeyState(VK_CONTROL)&0x8000)&&(m.wParam=='Z'||m.wParam=='Y')&&m.hwnd==panel){Actions::run(m.wParam=='Z'?239:246);continue;}
+        if(m.message==WM_KEYDOWN&&m.wParam==VK_RETURN&&GetParent(m.hwnd)&&std::any_of(Boards::live.begin(),Boards::live.end(),[&](auto b){return b->edit==m.hwnd;})){SendMessageW(GetParent(m.hwnd),WM_COMMAND,IDOK,0);continue;} if (setWnd && IsDialogMessageW(setWnd, &m)) continue; TranslateMessage(&m); DispatchMessageW(&m); }
+    TrimIcons(0);GdiFlush(); GdiplusShutdown(tok); return 0;
 }

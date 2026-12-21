@@ -1,24 +1,11 @@
-Как выпустить новую версию
+Для сборки в Windows откройте PowerShell в корне исходников.
+$env:Path = "C:\msys64\mingw64\bin;" + $env:Path
+.\build.bat
+При наличии NSIS в PATH выполните makensis setup.nsi
+Для ручного Portable положите оба EXE, README.txt, TESTING.md, themes, Safe-Mode.cmd и Restore-Desktop.cmd в пустой каталог с пустым portable.flag.
 
-1. Добавьте в начало CHANGELOG.md раздел новой версии:
-
-     ## 0.15.0
-
-     - что изменилось
-
-   Этот раздел станет описанием релиза на GitHub.
-2. git add . && git commit -m "0.15.0" && git push
-3. git tag v0.15.0 && git push origin v0.15.0
-
-Дальше всё делает GitHub Actions (вкладка Actions репозитория):
-- ставит версию из тега в код (менять DF_VERSION вручную не нужно);
-- собирает DesktopFolders.exe и установщик;
-- считает SHA-256 и публикует релиз с файлами
-  DesktopFolders-Setup-0.15.0.exe и DesktopFolders-Setup-0.15.0.sha256.
-Пользователи получат уведомление при следующей проверке обновлений.
-
-Требования
-- Тег вида vX.Y.Z, версия в CHANGELOG.md без буквы v.
-- Settings > Actions > General > Workflow permissions: "Read and write permissions".
-- Репозиторий публичный (иначе программа не сможет проверить обновления).
-- Имя репозитория для проверки обновлений задано константой DF_REPO в src/main.cpp.
+Для GitHub скопируйте содержимое исходников, включая .github, в корень репозитория.
+Проверьте git diff и успешную сборку Build check. Убедитесь, что в CHANGELOG.md есть раздел нужной версии.
+Теги v1.0.1-beta.2 и v1.0.1-rc.1 создают предварительные релизы. Тег v1.0.1 создаёт стабильный релиз.
+Создавайте тег только на проверенном коммите. Не переносите v0.14.1.
+Для локальной сборки новой версии обновите DF_VERSION, app.rc, DF_FILE_VERSION и DF_RELEASE_VERSION.

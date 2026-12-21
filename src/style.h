@@ -11,7 +11,6 @@ static void Own(HMENU m) {
         if (sub) Own(sub);
     }
 }
-static int menuMinW = 0;  // dropdown lists are at least as wide as their control
 static int Popup(HMENU m, POINT p, HWND owner) {
     mtext.clear(); Own(m);
     MENUINFO in{sizeof in}; in.fMask = MIM_BACKGROUND | MIM_APPLYTOSUBMENUS; in.hbrBack = Back(); SetMenuInfo(m, &in);
@@ -21,7 +20,7 @@ static int Popup(HMENU m, POINT p, HWND owner) {
 static void MeasureItem(MEASUREITEMSTRUCT* m) {
     const std::wstring& t = mtext[m->itemData].first;
     HDC dc = GetDC(0); HGDIOBJ o = SelectObject(dc, UiFont()); SIZE z{}; GetTextExtentPoint32W(dc, t.c_str(), t.size(), &z); SelectObject(dc, o); ReleaseDC(0, dc);
-    m->itemWidth = max((UINT)(z.cx + S(56)), (UINT)max(0, menuMinW - S(10))); m->itemHeight = t.empty() ? S(9) : S(30);
+    m->itemWidth = (UINT)(z.cx + S(56)); m->itemHeight = t.empty() ? S(9) : S(30);
 }
 static void DrawItem(DRAWITEMSTRUCT* d) {
     auto& it = mtext[d->itemData]; RECT r = d->rcItem; HDC dc = d->hDC;

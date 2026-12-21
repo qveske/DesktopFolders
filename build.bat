@@ -30,5 +30,7 @@ if errorlevel 1 (
   exit /b 1
 )
 echo.
+%CXX% -std=c++17 -Os -s -static -municode -mwindows -DUNICODE -D_UNICODE src/recovery.cpp app.o -o DesktopFolders-Recovery.exe -lshell32
+if errorlevel 1 exit /b 1
 echo Build complete: %~dp0DesktopFolders.exe
 pause
